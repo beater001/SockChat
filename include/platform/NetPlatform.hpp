@@ -1,7 +1,6 @@
 #pragma once
 #include <cstddef>
 using NetResult = std::ptrdiff_t;
-
 #ifdef _WIN32
   #ifndef WIN32_LEAN_AND_MEAN
     #define WIN32_LEAN_AND_MEAN
@@ -25,28 +24,36 @@ using NetResult = std::ptrdiff_t;
     return WSAStartup(MAKEWORD(2, 2), &wsa) == 0;
   }
   inline void netCleanup() { WSACleanup(); }
-  inline void closeSocket(SocketHandle s) { closesocket(s); }
+  inline void netCloseSocket(SocketHandle s) {
+    if (s != INVALID_SOCK)
+      closesocket(s);
+  }
   inline int getLastNetError() { return WSAGetLastError(); }
+  inline bool netIsInterrupted(int err) { return err == WSAEINTR; }
+  inline bool netIsWouldBlock(int err) { return err == WSAEWOULDBLOCK; }
+  inline bool netIsTimedOut(int err) { return err == WSAETIMEDOUT; }
 
-  inline bool setTcpListen(SocketHandle s) {
-    int yes = 1;
+  inline bool netSetReuseAddr(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
     return setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
                       reinterpret_cast<const char *>(&yes), sizeof(yes)) == 0;
   }
 
-  inline bool setUdpReuseAddr(SocketHandle s) { return setTcpListen(s); }
+  inline bool netSetUdpReuseAddr(SocketHandle s, bool enable = true) {
+    return netSetReuseAddr(s, enable);
+  }
 
-  inline bool setBroadcast(SocketHandle s) {
-    int yes = 1;
+  inline bool netSetBroadcast(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
     return setsockopt(s, SOL_SOCKET, SO_BROADCAST,
                       reinterpret_cast<const char *>(&yes), sizeof(yes)) == 0;
   }
 
-  inline bool setNonBlocking(SocketHandle s, bool nonBlocking = true) {
+  inline bool netSetNonBlocking(SocketHandle s, bool nonBlocking = true) {
     u_long mode = nonBlocking ? 1 : 0;
     return ioctlsocket(s, FIONBIO, &mode) == 0;
   }
-  inline bool setRecvTimeoutMs(SocketHandle s, int timeoutMs) {
+  inline bool netSetRecvTimeoutMs(SocketHandle s, int timeoutMs) {
     if (timeoutMs < 0)
       return false;
     DWORD tv = static_cast<DWORD>(timeoutMs);
@@ -106,16 +113,26 @@ using NetResult = std::ptrdiff_t;
     return true;
   }
   inline void netCleanup() {}
-  inline void closeSocket(SocketHandle s) { close(s); }
+  inline void netCloseSocket(SocketHandle s) {
+    if (s != INVALID_SOCK)
+      close(s);
+  }
   inline int getLastNetError() { return errno; }
+  inline bool netIsInterrupted(int err) { return err == EINTR; }
+  inline bool netIsWouldBlock(int err) {
+    return err == EAGAIN || err == EWOULDBLOCK;
+  }
+  inline bool netIsTimedOut(int err) {
+    return err == ETIMEDOUT || err == EAGAIN || err == EWOULDBLOCK;
+  }
 
-  inline bool setTcpListen(SocketHandle s) {
-    int yes = 1;
+  inline bool netSetReuseAddr(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
     return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0;
   }
 
-  inline bool setUdpReuseAddr(SocketHandle s) {
-    int yes = 1;
+  inline bool netSetUdpReuseAddr(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
     bool res = setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0;
     #ifdef SO_REUSEPORT
       res = res && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)) == 0;
@@ -123,19 +140,19 @@ using NetResult = std::ptrdiff_t;
     return res;
   }
 
-  inline bool setBroadcast(SocketHandle s) {
-    int yes = 1;
+  inline bool netSetBroadcast(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
     return setsockopt(s, SOL_SOCKET, SO_BROADCAST, &yes, sizeof(yes)) == 0;
   }
 
-  inline bool setNonBlocking(SocketHandle s, bool nonBlocking = true) {
+  inline bool netSetNonBlocking(SocketHandle s, bool nonBlocking = true) {
     int flags = fcntl(s, F_GETFL, 0);
     if (flags == -1)
       return false;
     flags = nonBlocking ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
     return fcntl(s, F_SETFL, flags) != -1;
   }
-  inline bool setRecvTimeoutMs(SocketHandle s, int timeoutMs) {
+  inline bool netSetRecvTimeoutMs(SocketHandle s, int timeoutMs) {
     if (timeoutMs < 0)
       return false;
     struct timeval tv{};
@@ -145,22 +162,22 @@ using NetResult = std::ptrdiff_t;
   }
   inline NetResult netRecv(SocketHandle s, void *buf, std::size_t len,
                            int flags = 0) {
-    return recv(s, buf, len, flags);
+    return ::recv(s, buf, len, flags);
   }
 
   inline NetResult netSend(SocketHandle s, const void *buf, std::size_t len,
                            int flags = 0) {
-    return send(s, buf, len, flags | NET_SEND_FLAGS);
+    return ::send(s, buf, len, flags | NET_SEND_FLAGS);
   }
 
   inline NetResult netRecvFrom(SocketHandle s, void *buf, std::size_t len,
                                sockaddr *addr, SockLen *addrLen, int flags = 0) {
-    return recvfrom(s, buf, len, flags, addr, addrLen);
+    return ::recvfrom(s, buf, len, flags, addr, addrLen);
   }
 
   inline NetResult netSendTo(SocketHandle s, const void *buf, std::size_t len,
                              const sockaddr *addr, SockLen addrLen,
                              int flags = 0) {
-    return sendto(s, buf, len, flags | NET_SEND_FLAGS, addr, addrLen);
+    return ::sendto(s, buf, len, flags | NET_SEND_FLAGS, addr, addrLen);
   }
 #endif
