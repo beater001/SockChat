@@ -7,7 +7,7 @@ protected:
   Socket() noexcept = default;
   Socket(Socket &&) noexcept;
   Socket &operator=(Socket &&) noexcept;
-  bool openRawSocket(int type, int protocol);
+  bool openRawSocket(int type, int protocol, int family = AF_INET);
 
 public:
   virtual ~Socket() noexcept;
@@ -20,5 +20,5 @@ public:
   int lastError() const noexcept;
   SocketHandle nativeSocket() const noexcept;
   void closeSocket() noexcept;
-  virtual bool openSocket() = 0;
+  virtual bool openSocket(int family = AF_INET) = 0;
 };
