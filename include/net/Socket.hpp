@@ -1,1 +1,24 @@
+#pragma once
+#include "../platform/NetPlatform.hpp"
+class Socket {
+protected:
+  SocketHandle fd_ = INVALID_SOCK;
+  mutable int lastError_ = 0;
+  Socket() noexcept = default;
+  Socket(Socket &&) noexcept;
+  Socket &operator=(Socket &&) noexcept;
+  bool openRawSocket(int type, int protocol);
 
+public:
+  virtual ~Socket() noexcept;
+  Socket(const Socket &) noexcept = delete;
+  Socket &operator=(const Socket &) noexcept = delete;
+  bool isValid() const noexcept;
+  virtual bool setReuseAddr(bool enable);
+  bool setNonBlocking(bool enable);
+  bool setRecvTimeoutMs(int timeoutMs);
+  int lastError() const noexcept;
+  SocketHandle nativeSocket() const noexcept;
+  void closeSocket() noexcept;
+  virtual bool openSocket() = 0;
+};
