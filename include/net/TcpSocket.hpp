@@ -14,5 +14,5 @@ public:
   TcpSocket acceptClient(SockAddr &addr);
   bool sendAll(const void *buf, std::size_t bytes) const;
   bool recvAll(void *buf, std::size_t bytes) const;
-  bool openSocket(int family) override;
+  bool openSocket(int family = AF_INET) override;
 };

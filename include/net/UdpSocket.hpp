@@ -12,7 +12,7 @@ public:
   bool setReuseAddr(bool enable) override;
   bool setBroadcast(bool enable);
   bool createListener(std::uint16_t port);
-  bool openSocket(int family) override;
+  bool openSocket(int family = AF_INET) override;
   NetResult recvFrom(SockAddr &addr, void *buf, std::size_t bytes) const;
   NetResult sendTo(const SockAddr &addr, const void *buf,
                    std::size_t bytes) const;

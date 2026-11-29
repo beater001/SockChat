@@ -11,7 +11,7 @@ public:
   SockAddr(const std::string &ip, std::uint16_t port, int family = AF_INET);
   static SockAddr any(std::uint16_t port, int family = AF_INET);
   static SockAddr loopback(std::uint16_t port, int family = AF_INET);
-  static SockAddr broadcast(std::uint16_t port, int family);
+  static SockAddr broadcast(std::uint16_t port);
   struct sockaddr *getPointerAddr();
   const struct sockaddr *getPointerAddr() const;
   std::string getIp() const;
