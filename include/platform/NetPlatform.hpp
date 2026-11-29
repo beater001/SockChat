@@ -18,6 +18,11 @@ using NetResult = std::ptrdiff_t;
   constexpr SocketHandle INVALID_SOCK = INVALID_SOCKET;
   constexpr int SOCK_ERROR = SOCKET_ERROR;
   constexpr int NET_SEND_FLAGS = 0;
+  constexpr int NET_ERR_BADF = WSAENOTSOCK;
+  constexpr int NET_ERR_INVAL = WSAEINVAL;
+  #ifndef SIO_UDP_CONNRESET
+    #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+  #endif
 
   inline bool netInit() {
     WSADATA wsa{};
@@ -31,7 +36,17 @@ using NetResult = std::ptrdiff_t;
   inline int getLastNetError() { return WSAGetLastError(); }
   inline bool netIsInterrupted(int err) { return err == WSAEINTR; }
   inline bool netIsWouldBlock(int err) { return err == WSAEWOULDBLOCK; }
+  inline bool netIsInProgress(int err) { return err == WSAEWOULDBLOCK; }
   inline bool netIsTimedOut(int err) { return err == WSAETIMEDOUT; }
+
+  inline void netConfigureSocketDefaults(SocketHandle s, bool isUdp) {
+    if (isUdp) {
+      DWORD bytesReturned = 0;
+      BOOL newBehavior = FALSE;
+      ::WSAIoctl(s, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
+                 nullptr, 0, &bytesReturned, nullptr, nullptr);
+    }
+  }
 
   inline bool netSetReuseAddr(SocketHandle s, bool enable = true) {
     int yes = enable ? 1 : 0;
@@ -101,6 +116,8 @@ using NetResult = std::ptrdiff_t;
   using SockLen = socklen_t;
   constexpr SocketHandle INVALID_SOCK = -1;
   constexpr int SOCK_ERROR = -1;
+  constexpr int NET_ERR_BADF = EBADF;
+  constexpr int NET_ERR_INVAL = EINVAL;
 
   #ifdef MSG_NOSIGNAL
     constexpr int NET_SEND_FLAGS = MSG_NOSIGNAL;
@@ -122,8 +139,18 @@ using NetResult = std::ptrdiff_t;
   inline bool netIsWouldBlock(int err) {
     return err == EAGAIN || err == EWOULDBLOCK;
   }
+  inline bool netIsInProgress(int err) { return err == EINPROGRESS; }
   inline bool netIsTimedOut(int err) {
     return err == ETIMEDOUT || err == EAGAIN || err == EWOULDBLOCK;
+  }
+
+  inline void netConfigureSocketDefaults(SocketHandle s, bool) {
+    #ifdef SO_NOSIGPIPE
+      int yes = 1;
+      ::setsockopt(s, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    #else
+      (void)s;
+    #endif
   }
 
   inline bool netSetReuseAddr(SocketHandle s, bool enable = true) {
