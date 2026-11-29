@@ -33,7 +33,10 @@ add_executable(test_udp tests/test_udp.cpp)
 target_link_libraries(test_udp PRIVATE sockchat_net)
 add_test(NAME test_udp COMMAND test_udp)
 
-foreach(target sockchat_net test_tcp test_udp)
+add_executable(chat_demo tests/chat_demo.cpp)
+target_link_libraries(chat_demo PRIVATE sockchat_net Threads::Threads)
+
+foreach(target sockchat_net test_tcp test_udp chat_demo)
   if(MSVC)
     target_compile_options(${target} PRIVATE /W4)
   else()
