@@ -6,16 +6,13 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
-add_library(sockchat_net STATIC
-  src/net/SockAddr.cpp
-  src/net/Socket.cpp
-  src/net/TcpSocket.cpp
-  src/net/UdpSocket.cpp
-)
+add_library(
+  sockchat_net STATIC
+  src/net/SockAddr.cpp src/net/Socket.cpp src/net/TcpSocket.cpp
+  src/net/UdpSocket.cpp src/protocol/Packet.cpp)
 
-target_include_directories(sockchat_net PUBLIC
-  ${CMAKE_CURRENT_SOURCE_DIR}/include
-)
+target_include_directories(sockchat_net
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 if(WIN32)
   target_link_libraries(sockchat_net PUBLIC ws2_32)

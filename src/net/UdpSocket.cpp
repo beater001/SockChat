@@ -1,4 +1,7 @@
 #include "net/UdpSocket.hpp"
+#include "net/SockAddr.hpp"
+#include "platform/NetPlatform.hpp"
+#include <cstdint>
 
 namespace {
 
@@ -111,4 +114,16 @@ NetResult UdpSocket::sendTo(const SockAddr &addr, const void *buf,
     lastError_ = err;
     return SOCK_ERROR;
   }
+}
+bool UdpSocket::bindAddr(const SockAddr &addr) {
+  if (!isValid()) {
+    lastError_ = NET_ERR_INVAL;
+    return false;
+  }
+  if (::bind(fd_, addr.getPointerAddr(), addr.getAddrSize()) == SOCK_ERROR) {
+    lastError_ = getLastNetError();
+    return false;
+  }
+  lastError_ = 0;
+  return true;
 }
