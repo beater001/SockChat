@@ -12,8 +12,8 @@ enum class PeerStatus : std::uint8_t {
   Online = 0x01,
 };
 
-// Wire format Payload (39B):
-// Name(32B, null-padded) | TcpPort(2B, BE) | Status(1B) | PeerId(4B, BE)
+// Wire format Payload:
+// Name(2B len + <=32B) | TcpPort(2B, BE) | Status(1B) | PeerId(4B, BE)
 class DiscoveryPacket : public Packet {
 public:
   std::string name;
