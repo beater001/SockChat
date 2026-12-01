@@ -33,7 +33,8 @@ public:
   virtual void encodePayload(ByteWrite &out) const = 0;
   virtual bool decodePayload(ByteRead &in) = 0;
 
-  // Wire format: Magic(2B:'S','C') | Version(1B) | Type(1B) | PayloadLen(4B, BE) | Payload(NB)
+  // Wire format: Magic(2B:'S','C') | Version(1B) | Type(1B) | PayloadLen(4B,
+  // BE) | Payload(NB)
   std::vector<std::uint8_t> serialize() const;
 
   static void encodeHeader(ByteWrite &out, PacketType type,
