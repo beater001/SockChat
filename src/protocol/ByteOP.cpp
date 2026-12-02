@@ -47,13 +47,15 @@ bool ByteRead::readBytes(void *dst, std::size_t len) {
   offset_ += len;
   return true;
 }
+
 bool ByteRead::readString(std::string &str, std::size_t maxLen) {
+  const std::size_t savedOffset = offset_; // Lưu vị trí trước khi đọc
   std::uint16_t len = 0;
   if (!readU16(len)) {
-    offset_ -= 2;
-    return false;
+    return false; // readU16 fail thì offset_ chưa tăng -> KHÔNG được trừ 2
   }
   if (len > maxLen || remaining() < len) {
+    offset_ = savedOffset; // Rollback lại 2 byte đã đọc cho len
     return false;
   }
   str.assign(reinterpret_cast<const char *>(data_ + offset_), len);
@@ -70,11 +72,15 @@ void ByteWrite::writeU32(std::uint32_t value) {
   value = htonl(value);
   writeBytes(&value, sizeof(value));
 }
+
 void ByteWrite::writeString(const std::string &str) {
-  std::size_t len = str.size();
+  // Dùng toán tử ? : thay vì std::min để tránh đụng macro min() của winsock2.h trên Windows
+  const std::size_t len = (str.size() > 65535u) ? 65535u : str.size();
   writeU16(static_cast<std::uint16_t>(len));
-  writeBytes(str.c_str(), len);
+  writeBytes(str.data(), len);
 }
+
+
 void ByteWrite::writeBytes(const void *data, std::size_t len) {
   if (data == nullptr || len == 0) {
     return;
