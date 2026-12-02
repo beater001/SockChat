@@ -116,7 +116,11 @@ NetResult UdpSocket::sendTo(const SockAddr &addr, const void *buf,
   }
 }
 bool UdpSocket::bindAddr(const SockAddr &addr) {
-  if (!isValid()) {
+  if (!isValid() ) {
+    lastError_ = NET_ERR_BADF;
+    return false;
+  }
+  if (!addr.isValid()){
     lastError_ = NET_ERR_INVAL;
     return false;
   }

@@ -81,6 +81,7 @@ private:
   std::unordered_map<std::uint32_t, PeerInfo> peers_;
 
   std::atomic<PeerStatus> localStatus_{PeerStatus::Online};
+  mutable std::mutex sendMutex_;
   mutable std::mutex callbacksMutex_;
   DiscoveryCallbacks callbacks_;
 

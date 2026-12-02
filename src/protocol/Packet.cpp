@@ -9,6 +9,7 @@ std::vector<std::uint8_t> Packet::serialize() const {
     }
 
     ByteWrite out;
+    out.reserve(PACKET_HEADER_SIZE + payload.size());
     encodeHeader(out, getType(),
                  static_cast<std::uint32_t>(payload.size()));
 
@@ -24,6 +25,18 @@ void Packet::encodeHeader(ByteWrite &out, PacketType type,
     out.writeU8(PROTOCOL_VERSION);
     out.writeU8(static_cast<std::uint8_t>(type));
     out.writeU32(payloadLength);
+}
+
+bool Packet::isValidPacketType(std::uint8_t raw) noexcept {
+    switch (static_cast<PacketType>(raw)) {
+    case PacketType::Discovery:
+    case PacketType::ChatMessage:
+    case PacketType::FileMeta:
+    case PacketType::FileChunk:
+    case PacketType::FileAck:
+        return true;
+    }
+    return false;
 }
 
 bool Packet::decodeHeader(ByteRead &in, PacketHeader &outHeader) {
@@ -51,6 +64,10 @@ bool Packet::decodeHeader(ByteRead &in, PacketHeader &outHeader) {
     }
 
     if (version != PROTOCOL_VERSION) {
+        return false;
+    }
+
+    if (!isValidPacketType(type)) {
         return false;
     }
 

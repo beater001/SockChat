@@ -40,4 +40,5 @@ public:
   static void encodeHeader(ByteWrite &out, PacketType type,
                            std::uint32_t payloadLength);
   static bool decodeHeader(ByteRead &in, PacketHeader &outHeader);
+  static bool isValidPacketType(std::uint8_t raw) noexcept;
 };
