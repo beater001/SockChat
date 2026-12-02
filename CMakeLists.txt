@@ -28,7 +28,8 @@ sockchat_apply_warnings(sockchat_net)
 
 # 1. Protocol layer (ByteOP, Packet, and future chat/, discovery/, file/)
 add_library(sockchat_protocol STATIC src/protocol/ByteOP.cpp
-                                     src/protocol/Packet.cpp)
+                                     src/protocol/Packet.cpp
+                                     src/protocol/discovery/DiscoveryPacket.cpp)
 target_link_libraries(sockchat_protocol PUBLIC sockchat_net)
 sockchat_apply_warnings(sockchat_protocol)
 
