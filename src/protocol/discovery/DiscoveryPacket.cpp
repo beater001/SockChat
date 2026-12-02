@@ -1,5 +1,5 @@
 #include "protocol/discovery/DiscoveryPacket.hpp"
-#include "utility"
+#include <utility>
 void DiscoveryPacket::encodePayload(ByteWrite &out) const
 {
     // cut name to 32 byte for safety and save [2B length + string]
@@ -31,8 +31,9 @@ bool DiscoveryPacket::decodePayload(ByteRead &in)
     if (!in.readU32(decodedPeerId))
         return false;
 
-    //Check status
-    if (rawStatus != static_cast<std::uint8_t>(PeerStatus::Offline) && rawStatus != static_cast<std::uint8_t>(PeerStatus::Online))
+    // Check status
+    if (rawStatus != static_cast<std::uint8_t>(PeerStatus::Offline) && rawStatus != static_cast<std::uint8_t>(PeerStatus::Online) &&
+        rawStatus != static_cast<std::uint8_t>(PeerStatus::Away))
     {
         return false;
     }
