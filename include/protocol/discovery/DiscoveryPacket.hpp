@@ -10,10 +10,23 @@ inline constexpr std::uint16_t DEFAULT_DISCOVERY_PORT = 45454;
 enum class PeerStatus : std::uint8_t {
   Offline = 0x00,
   Online = 0x01,
+  Away = 0x02,
 };
 
-// Wire format Payload (39B):
-// Name(32B, null-padded) | TcpPort(2B, BE) | Status(1B) | PeerId(4B, BE)
+inline const char *peerStatusToString(PeerStatus status) noexcept {
+  switch (status) {
+  case PeerStatus::Online:
+    return "online";
+  case PeerStatus::Away:
+    return "away";
+  case PeerStatus::Offline:
+  default:
+    return "offline";
+  }
+}
+
+// Wire format Payload:
+// Name(2B len + <=32B) | TcpPort(2B, BE) | Status(1B) | PeerId(4B, BE)
 class DiscoveryPacket : public Packet {
 public:
   std::string name;
