@@ -61,9 +61,7 @@ void installSignalHandlers() {
 #endif
 }
 
-// ============================================================================
 // Các hàm xử lý chuỗi nhỏ gọn, dễ đọc
-// ============================================================================
 
 // Cắt khoảng trắng ở 2 đầu chuỗi
 std::string trimSpaces(const std::string &s) {
