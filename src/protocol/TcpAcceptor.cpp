@@ -1,71 +1,155 @@
 #include "protocol/TcpAcceptor.hpp"
 #include "protocol/TcpPacketIO.hpp"
 
-// TODO(Trọng): Implement TcpAcceptor ("TCP acceptor" + "TCP receiver (one per connection)").
+#include <utility>
+#include <vector>
 
-TcpAcceptor::~TcpAcceptor() { stop(); }
+namespace {
+
+constexpr int kAcceptPollTimeoutMs = 200;
+constexpr int kInitialHeaderTimeoutMs = 5000;
+
+} // namespace
+
+TcpAcceptor::~TcpAcceptor() {
+    stop();
+}
 
 bool TcpAcceptor::start(TcpSocket listener, TcpDispatchCallbacks callbacks) {
-  // TODO(Trọng):
-  // 1. Reject if running_.load() or !listener.isValid()
-  // 2. Move listener into listener_, store callbacks_, set running_ = true
-  // 3. Launch acceptThread_ = std::thread(&TcpAcceptor::acceptLoop, this)
-  (void)listener;
-  (void)callbacks;
-  return false;
+    if (running_.load() || !listener.isValid()) {
+        return false;
+    }
+
+    listener_ = std::move(listener);
+    callbacks_ = std::move(callbacks);
+    running_.store(true);
+    acceptThread_ = std::thread(&TcpAcceptor::acceptLoop, this);
+    return true;
 }
 
 void TcpAcceptor::stop() {
-  // TODO(Trọng):
-  // 1. Exchange running_ = false
-  // 2. listener_.shutdownSocket(); listener_.closeSocket();
-  // 3. Join acceptThread_ if joinable
-  // 4. Move workers_ out under workersMutex_ and join all remaining worker threads
-  running_.store(false);
-  listener_.shutdownSocket();
-  listener_.closeSocket();
-  if (acceptThread_.joinable()) {
-    acceptThread_.join();
-  }
+    running_.store(false);
+    listener_.shutdownSocket();
+    listener_.closeSocket();
+
+    if (acceptThread_.joinable()) {
+        acceptThread_.join();
+    }
+
+    decltype(workers_) remainingWorkers;
+    {
+        std::lock_guard<std::mutex> lock(workersMutex_);
+        remainingWorkers = std::move(workers_);
+        workers_.clear();
+    }
+
+    for (auto &slot : remainingWorkers) {
+        if (slot && slot->thread.joinable()) {
+            slot->thread.join();
+        }
+    }
 }
 
-bool TcpAcceptor::isRunning() const noexcept { return running_.load(); }
+bool TcpAcceptor::isRunning() const noexcept {
+    return running_.load();
+}
 
 std::size_t TcpAcceptor::activeConnectionCount() const {
-  std::lock_guard<std::mutex> lock(workersMutex_);
-  std::size_t active = 0;
-  for (const auto &slot : workers_) {
-    if (!slot->done.load())
-      ++active;
-  }
-  return active;
+    std::lock_guard<std::mutex> lock(workersMutex_);
+    std::size_t active = 0;
+    for (const auto &slot : workers_) {
+        if (slot && !slot->done.load()) {
+            ++active;
+        }
+    }
+    return active;
 }
 
 void TcpAcceptor::acceptLoop() {
-  // TODO(Trọng):
-  // While running_.load():
-  // 1. int wr = listener_.waitReadable(200); if (wr <= 0) continue/break;
-  // 2. SockAddr peerAddr; TcpSocket client = listener_.acceptClient(peerAddr);
-  // 3. Reap finished workers, wrap client in std::shared_ptr<TcpSocket>,
-  //    spawn WorkerSlot thread calling dispatchConnection(sockPtr, peerAddr.getIp())
-  //    and mark slot->done = true on exit.
+    while (running_.load()) {
+        int wr = listener_.waitReadable(kAcceptPollTimeoutMs);
+        if (wr < 0) {
+            break;
+        }
+        if (wr == 0) {
+            continue;
+        }
+
+        SockAddr peerAddr;
+        TcpSocket client = listener_.acceptClient(peerAddr);
+        if (!client.isValid()) {
+            continue;
+        }
+
+        reapFinishedWorkers();
+
+        auto sockPtr = std::make_shared<TcpSocket>(std::move(client));
+        std::string remoteIp = peerAddr.getIp();
+
+        auto slot = std::make_unique<WorkerSlot>();
+        WorkerSlot *rawSlot = slot.get();
+        rawSlot->thread = std::thread([this, rawSlot, sockPtr, remoteIp]() {
+            dispatchConnection(sockPtr, remoteIp);
+            rawSlot->done.store(true);
+        });
+
+        {
+            std::lock_guard<std::mutex> lock(workersMutex_);
+            workers_.push_back(std::move(slot));
+        }
+    }
 }
 
 void TcpAcceptor::dispatchConnection(std::shared_ptr<TcpSocket> sock,
                                      const std::string &remoteIp) {
-  // TODO(Trọng):
-  // 1. Call recvPacket(*sock, header, payload, running_, 5000)
-  // 2. If Ok && header.type == PacketType::ChatHello:
-  //      decode ChatHelloPacket (ensure in.remaining() == 0) and invoke
-  //      callbacks_.onChatConnection(sock, remoteIp, hello)
-  // 3. Else if Ok && header.type == PacketType::FileMeta:
-  //      decode FileMetaPacket (ensure in.remaining() == 0) and invoke
-  //      callbacks_.onFileConnection(sock, remoteIp, meta)
-  // 4. Else close sock.
-  (void)sock;
-  (void)remoteIp;
+    if (!sock || !sock->isValid()) {
+        return;
+    }
+
+    PacketHeader header;
+    std::vector<std::uint8_t> payload;
+    auto status = recvPacket(*sock, header, payload, running_, kInitialHeaderTimeoutMs);
+
+    if (status == decltype(status)::Ok && header.type == PacketType::ChatHello) {
+        ByteRead in(payload);
+        ChatHelloPacket hello;
+        if (hello.decodePayload(in) && in.remaining() == 0 &&
+            callbacks_.onChatConnection) {
+            callbacks_.onChatConnection(sock, remoteIp, hello);
+            return;
+        }
+    } else if (status == decltype(status)::Ok && header.type == PacketType::FileMeta) {
+        ByteRead in(payload);
+        FileMetaPacket meta;
+        if (meta.decodePayload(in) && in.remaining() == 0 &&
+            callbacks_.onFileConnection) {
+            callbacks_.onFileConnection(sock, remoteIp, meta);
+            return;
+        }
+    }
+
+    sock->shutdownSocket();
+    sock->closeSocket();
 }
 
 void TcpAcceptor::reapFinishedWorkers() {
-  // TODO(Trọng): Remove and join WorkerSlot entries where slot->done.load() == true.
+    decltype(workers_) finishedWorkers;
+    {
+        std::lock_guard<std::mutex> lock(workersMutex_);
+        auto it = workers_.begin();
+        while (it != workers_.end()) {
+            if (*it && (*it)->done.load()) {
+                finishedWorkers.push_back(std::move(*it));
+                it = workers_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+
+    for (auto &slot : finishedWorkers) {
+        if (slot && slot->thread.joinable()) {
+            slot->thread.join();
+        }
+    }
 }
