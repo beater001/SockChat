@@ -1,8 +1,11 @@
 build/
+build-*/
+.cache/
 .vscode/
 .idea/
-tests/
+experiments/
+CMakeUserPresets.json
+*.log
 *.o
 *.obj
 *.exe
-

@@ -25,6 +25,70 @@ bool TcpSocket::connectTo(const SockAddr &addr) {
   return true;
 }
 
+bool TcpSocket::connectTo(const SockAddr &addr, int timeoutMs) {
+  if (!addr.isValid() || timeoutMs < 0) {
+    lastError_ = NET_ERR_INVAL;
+    return false;
+  }
+  const bool openedHere = !isValid();
+  if (openedHere && !openSocket(addr.getFamily()))
+    return false;
+
+  auto failConnect = [this, openedHere](int err) {
+    if (openedHere)
+      closeSocket();
+    else
+      setNonBlocking(false);
+    lastError_ = err;
+    return false;
+  };
+
+  if (!setNonBlocking(true))
+    return failConnect(lastError_);
+
+  if (::connect(fd_, addr.getPointerAddr(), addr.getAddrSize()) == 0) {
+    if (!setNonBlocking(false))
+      return failConnect(lastError_);
+    lastError_ = 0;
+    return true;
+  }
+
+  int err = getLastNetError();
+  if (!netIsInProgress(err))
+    return failConnect(err);
+
+  const int waitRes = netWaitConnect(fd_, timeoutMs);
+  if (waitRes == 0)
+    return failConnect(NET_ERR_TIMEDOUT);
+  if (waitRes < 0)
+    return failConnect(getLastNetError());
+
+  int soErr = 0;
+  if (!netGetSocketError(fd_, soErr))
+    return failConnect(getLastNetError());
+  if (soErr != 0)
+    return failConnect(soErr);
+
+  if (!setNonBlocking(false))
+    return failConnect(lastError_);
+
+  lastError_ = 0;
+  return true;
+}
+
+bool TcpSocket::setNoDelay(bool enable) {
+  if (!isValid()) {
+    lastError_ = NET_ERR_BADF;
+    return false;
+  }
+  if (!netSetNoDelay(fd_, enable)) {
+    lastError_ = getLastNetError();
+    return false;
+  }
+  lastError_ = 0;
+  return true;
+}
+
 bool TcpSocket::createListener(std::uint16_t port, int backlog) {
   if (backlog < 0) {
     lastError_ = NET_ERR_INVAL;
@@ -33,23 +97,22 @@ bool TcpSocket::createListener(std::uint16_t port, int backlog) {
   if (!openSocket(AF_INET))
     return false;
 
-  auto failAndClose = [this]() {
-    int err = getLastNetError();
+  auto closeWithError = [this](int err) {
     closeSocket();
     lastError_ = err;
     return false;
   };
 
   if (!setReuseAddr(true))
-    return failAndClose();
+    return closeWithError(lastError_);
 
   SockAddr bindAddr = SockAddr::any(port, AF_INET);
   if (::bind(fd_, bindAddr.getPointerAddr(), bindAddr.getAddrSize()) ==
       SOCK_ERROR) {
-    return failAndClose();
+    return closeWithError(getLastNetError());
   }
   if (::listen(fd_, backlog) == SOCK_ERROR)
-    return failAndClose();
+    return closeWithError(getLastNetError());
 
   lastError_ = 0;
   return true;

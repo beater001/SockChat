@@ -12,10 +12,13 @@ public:
   bool readU8(std::uint8_t &out);
   bool readU16(std::uint16_t &out);
   bool readU32(std::uint32_t &out);
+  bool readU64(std::uint64_t &out);
   bool readBytes(void *out, std::size_t len);
   bool readString(std::string &out,
                   std::size_t maxLen = 65535u); // uint16_t length-prefixed
 
+  bool skip(std::size_t len);
+  std::size_t offset() const noexcept;
   std::size_t remaining() const noexcept;
 
 private:
@@ -29,8 +32,9 @@ public:
   void writeU8(std::uint8_t value);
   void writeU16(std::uint16_t value);
   void writeU32(std::uint32_t value);
+  void writeU64(std::uint64_t value);
   void writeBytes(const void *data, std::size_t len);
-  void writeString(const std::string &str); // uint16_t length-prefixed
+  void writeString(const std::string &str); // uint16_t length-prefixed (clamped to 65535)
 
   void reserve(std::size_t capacity);
   void clear() noexcept;

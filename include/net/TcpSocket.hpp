@@ -10,8 +10,10 @@ public:
   TcpSocket(TcpSocket &&) noexcept = default;
   TcpSocket &operator=(TcpSocket &&) noexcept = default;
   bool connectTo(const SockAddr &addr);
+  bool connectTo(const SockAddr &addr, int timeoutMs);
   bool createListener(std::uint16_t port, int backlog);
   TcpSocket acceptClient(SockAddr &addr);
+  bool setNoDelay(bool enable);
   bool sendAll(const void *buf, std::size_t bytes) const;
   bool recvAll(void *buf, std::size_t bytes) const;
   bool openSocket(int family = AF_INET) override;

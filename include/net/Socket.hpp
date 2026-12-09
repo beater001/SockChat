@@ -17,6 +17,9 @@ public:
   virtual bool setReuseAddr(bool enable);
   bool setNonBlocking(bool enable);
   bool setRecvTimeoutMs(int timeoutMs);
+  bool setSendTimeoutMs(int timeoutMs);
+  int waitReadable(int timeoutMs) const noexcept;
+  void shutdownSocket() noexcept;
   int lastError() const noexcept;
   SocketHandle nativeSocket() const noexcept;
   void closeSocket() noexcept;

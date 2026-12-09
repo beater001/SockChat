@@ -36,9 +36,9 @@ flowchart TD
 | File | Thay đổi chính | Lý do |
 | :--- | :--- | :--- |
 | `include/protocol/ByteOP.hpp` | Thêm `#pragma once`, thêm `public:`, sửa typo `read8yte` → `readBytes`, bỏ `const` ở tham số out của `ByteRead`, đổi kiểu trả về `ByteRead` từ `void` → `bool`. | Khung cũ không biên dịch được, không ghi được dữ liệu đầu ra và không báo lỗi khi gói tin bị cắt cụt. |
-| `include/protocol/ByteOP.hpp` | Đổi `ByteRead` sang non-owning pointer (`data_`, `size_`, `offset_`), thêm constructor, `remaining()`, `skip()`, `writeU64`/`readU64`, `writeFixedString`/`readFixedString`, và getter `buffer()`/`data()`/`size()` ở `ByteWrite`. | Tránh copy thừa khi nhận buffer từ `UdpSocket::recvFrom`, theo dõi được vị trí đọc, tách rõ chuỗi cố định 32B (Discovery) và chuỗi độ dài động (TCP Chat/File). |
-| `include/protocol/Packet.hpp` | Định nghĩa rõ `PROTOCOL_MAGIC`, `PROTOCOL_VERSION`, `PACKET_HEADER_SIZE`, `MAX_PACKET_PAYLOAD_SIZE`, `enum class PacketType`, `struct PacketHeader`, và `Packet::serialize()`. | Chặn gói rác/giả mạo gây tràn RAM (`MAX_PACKET_PAYLOAD_SIZE`), tự động tính `PayloadLength` tránh lệch byte, và chừa sẵn mã `PacketType` cho TCP. |
-| `include/protocol/discovery/DiscoveryPacket.hpp` | Kế thừa `Packet`, sửa lỗi lặp `encodePayLoad()`, thống nhất thứ tự trường khớp sơ đồ, nâng `PeerId` từ `uint16_t` (2B) → `uint32_t` (4B), thêm `enum class PeerStatus` và `DEFAULT_DISCOVERY_PORT`. | Giảm rủi ro trùng `PeerId` khi chạy nhiều máy/instance; hỗ trợ gửi gói `Offline` khi thoát app để xóa peer tức thì. |
+| `include/protocol/ByteOP.hpp` | Đổi `ByteRead` sang non-owning pointer (`data_`, `size_`, `offset_`), thêm constructor, `remaining()`, `skip()`, `offset()`, `writeU64`/`readU64`, `readString`/`writeString` (uint16 length-prefixed), và getter `buffer()`/`data()`/`size()` ở `ByteWrite`. | Tránh copy thừa khi nhận buffer từ `UdpSocket::recvFrom`, theo dõi vị trí đọc, kiểm tra biên an toàn (kèm rollback `offset_` khi đọc lỗi) và hỗ trợ kích thước 64-bit cho truyền file. |
+| `include/protocol/Packet.hpp` | Định nghĩa rõ `PROTOCOL_MAGIC`, `PROTOCOL_VERSION`, `PACKET_HEADER_SIZE`, `MAX_PACKET_PAYLOAD_SIZE`, `enum class PacketType`, `struct PacketHeader`, `Packet::serialize()` và `Packet::serializeTo()`. | Chặn gói rác/giả mạo gây tràn RAM (`MAX_PACKET_PAYLOAD_SIZE`), tự động tính `PayloadLength` tránh lệch byte, và chừa sẵn mã `PacketType` cho TCP Chat/File. |
+| `include/protocol/discovery/DiscoveryPacket.hpp` | Kế thừa `Packet`, dùng `writeString`/`readString` (tối đa `DISCOVERY_NAME_SIZE = 32` byte), nâng `PeerId` từ `uint16_t` (2B) → `uint32_t` (4B), thêm `enum class PeerStatus` (`Offline`, `Online`, `Away`) và `DEFAULT_DISCOVERY_PORT`. | Giảm rủi ro trùng `PeerId` khi chạy nhiều máy/instance; hỗ trợ trạng thái `Away` và gửi gói `Offline` khi thoát app để xóa peer tức thì. |
 | `src/net/UdpSocket.cpp` *(cần fix nhỏ)* | Trong `bindAddr()`: đổi mã lỗi khi `!isValid()` thành `NET_ERR_BADF` và thêm kiểm tra `!addr.isValid()`. | Đồng bộ quy ước báo lỗi với các hàm khác trong `Socket`/`TcpSocket`/`UdpSocket`. |
 | `CMakeLists.txt` *(cần fix nhỏ)* | Không hardcode bắt buộc folder `tests/` (vì `tests/` đang nằm trong `.gitignore`). | Tránh lỗi configure CMake khi thành viên khác pull code từ GitHub về. |
 
@@ -60,14 +60,14 @@ flowchart TD
 | `3` | 1 B | `Type` | `uint8` | `PacketType` (`0x01` = Discovery; `0x10+` = TCP Chat/File) |
 | `4` | 4 B | `PayloadLength` | `uint32` (BE) | Số byte của phần Payload theo sau (`<= MAX_PACKET_PAYLOAD_SIZE`) |
 
-### B. Discovery Payload — cố định `39 bytes` (Tổng gói UDP = `47 bytes`)
+### B. Discovery Payload — biến thiên `9–41 bytes` (Tổng gói UDP = `17–49 bytes`)
 
 | Offset | Kích thước | Trường | Kiểu | Ghi chú |
 | :---: | :---: | :--- | :--- | :--- |
-| `0` | 32 B | `Name` | `char[32]` | Tên hiển thị, padding bằng `\0` cho đủ 32 byte (tối đa 31–32 byte) |
-| `32` | 2 B | `TcpPort` | `uint16` (BE) | Cổng TCP mà peer đang mở để nhận kết nối chat/file |
-| `34` | 1 B | `Status` | `uint8` | `PeerStatus` (`0x00` = Offline, `0x01` = Online) |
-| `35` | 4 B | `PeerId` | `uint32` (BE) | ID ngẫu nhiên sinh khi khởi chạy app (`std::random_device` + `mt19937`) để lọc gói tự gửi và phân biệt nhiều instance |
+| `0` | `2 + N` B (`N <= 32`) | `Name` | `uint16` (BE) + `char[N]` | Độ dài 2B (`uint16_t`) theo sau bởi tối đa 32 byte UTF-8 tên hiển thị (không padding `\0`) |
+| `2 + N` | 2 B | `TcpPort` | `uint16` (BE) | Cổng TCP mà peer đang mở để nhận kết nối chat/file |
+| `4 + N` | 1 B | `Status` | `uint8` | `PeerStatus` (`0x00` = Offline, `0x01` = Online, `0x02` = Away) |
+| `5 + N` | 4 B | `PeerId` | `uint32` (BE) | ID ngẫu nhiên sinh khi khởi chạy app (`std::random_device` + `mt19937`) để lọc gói tự gửi và phân biệt nhiều instance |
 
 ---
 
@@ -92,8 +92,8 @@ public:
   bool readU32(std::uint32_t &out);
   bool readU64(std::uint64_t &out);
   bool readBytes(void *out, std::size_t len);
-  bool readFixedString(std::string &out, std::size_t fixedLen);
-  bool readString(std::string &out); // uint16_t length-prefixed
+  bool readString(std::string &out,
+                  std::size_t maxLen = 65535u); // uint16_t length-prefixed
 
   bool skip(std::size_t len);
   std::size_t offset() const noexcept;
@@ -112,8 +112,7 @@ public:
   void writeU32(std::uint32_t value);
   void writeU64(std::uint64_t value);
   void writeBytes(const void *data, std::size_t len);
-  void writeFixedString(const std::string &str, std::size_t fixedLen);
-  void writeString(const std::string &str); // uint16_t length-prefixed
+  void writeString(const std::string &str); // uint16_t length-prefixed (clamped to 65535)
 
   void reserve(std::size_t capacity);
   void clear() noexcept;
@@ -127,9 +126,9 @@ private:
 ```
 
 > **Lưu ý khi cài đặt (`src/protocol/ByteOP.cpp`):**
-> - Mọi hàm `read*` phải kiểm tra `if (remaining() < needed) return false;` trước khi đọc (tránh tràn bộ đệm).
-> - Chuyển Big-Endian bằng bit-shift (ví dụ `writeU16`: đẩy `(v >> 8) & 0xFF` rồi `v & 0xFF`).
-> - `writeFixedString(str, fixedLen)`: ghi tối đa `fixedLen` byte của `str`, nếu ngắn hơn thì điền thêm `0x00` cho đủ `fixedLen`. `readFixedString` đọc đúng `fixedLen` byte và cắt tại ký tự `\0` đầu tiên.
+> - Mọi hàm `read*` phải kiểm tra `if (remaining() < needed) return false;` trước khi đọc (tránh tràn bộ đệm); `readString` và `readU64` rollback `offset_` về vị trí cũ nếu đọc dở dang thất bại.
+> - `writeU16`/`writeU32` dùng `htons`/`htonl`; `writeU64`/`readU64` tách 32-bit cao/thấp qua `writeU32`/`readU32` bằng dịch bit (`>> 32`, `<< 32`) để độc lập hoàn toàn giữa Winsock và POSIX.
+> - `writeString` ghi độ dài `uint16_t` (cắt tối đa 65535 byte) rồi dữ liệu chuỗi; `readString(out, maxLen)` từ chối nếu độ dài vượt quá `maxLen` hoặc `remaining()`.
 
 ---
 
@@ -150,11 +149,15 @@ inline constexpr std::uint32_t MAX_PACKET_PAYLOAD_SIZE = 1024 * 1024; // 1 MB
 
 enum class PacketType : std::uint8_t {
   Discovery = 0x01,
-  // Chừa sẵn cho giai đoạn TCP:
   ChatMessage = 0x10,
+  ChatHello = 0x11,
+  ChatHelloAck = 0x12,
+  ChatBye = 0x13,
   FileMeta = 0x20,
   FileChunk = 0x21,
   FileAck = 0x22,
+  FileEnd = 0x23,
+  FileCancel = 0x24,
 };
 
 struct PacketHeader {
@@ -171,18 +174,19 @@ public:
   virtual void encodePayload(ByteWrite &out) const = 0;
   virtual bool decodePayload(ByteRead &in) = 0;
 
-  // Wire format: Magic(2B:'S','C') | Version(1B) | Type(1B) | PayloadLen(4B, BE) | Payload(NB)
+  bool serializeTo(std::vector<std::uint8_t> &outBuf) const;
   std::vector<std::uint8_t> serialize() const;
 
   static void encodeHeader(ByteWrite &out, PacketType type,
                            std::uint32_t payloadLength);
   static bool decodeHeader(ByteRead &in, PacketHeader &outHeader);
+  static bool isValidPacketType(std::uint8_t raw) noexcept;
 };
 ```
 
 > **Lưu ý khi cài đặt (`src/protocol/Packet.cpp`):**
-> - `serialize()`: gọi `encodePayload(payloadBuf)` → gọi `encodeHeader(packetBuf, getType(), static_cast<uint32_t>(payloadBuf.size()))` → `packetBuf.writeBytes(payloadBuf.data(), payloadBuf.size())` → trả về `packetBuf.buffer()`.
-> - `decodeHeader()`: kiểm tra đủ 8 byte, `magic0 == 'S' && magic1 == 'C'`, `version == PROTOCOL_VERSION`, `payloadLength <= MAX_PACKET_PAYLOAD_SIZE`, và kiểm tra `type` thuộc các giá trị hợp lệ của `PacketType`.
+> - `serializeTo()`: gọi `encodePayload(payloadBuf)` → nếu `payloadBuf.size() > MAX_PACKET_PAYLOAD_SIZE` trả `false` → gọi `encodeHeader` → ghép payload → trả `true`. `serialize()` trả về vector rỗng nếu `serializeTo()` thất bại (mọi nơi gọi cần kiểm tra rỗng).
+> - `decodeHeader()`: kiểm tra đủ 8 byte, `magic0 == 'S' && magic1 == 'C'`, `version == PROTOCOL_VERSION`, `isValidPacketType(type)`, `payloadLength <= MAX_PACKET_PAYLOAD_SIZE`.
 
 ---
 
@@ -196,15 +200,21 @@ public:
 #include <string>
 
 inline constexpr std::size_t DISCOVERY_NAME_SIZE = 32;
+inline constexpr std::size_t DISCOVERY_PAYLOAD_MIN_SIZE = 9;
+inline constexpr std::size_t DISCOVERY_PAYLOAD_MAX_SIZE =
+    2 + DISCOVERY_NAME_SIZE + 2 + 1 + 4; // 41 bytes
+inline constexpr std::size_t DISCOVERY_PACKET_MAX_SIZE =
+    PACKET_HEADER_SIZE + DISCOVERY_PAYLOAD_MAX_SIZE; // 49 bytes
 inline constexpr std::uint16_t DEFAULT_DISCOVERY_PORT = 45454;
 
 enum class PeerStatus : std::uint8_t {
   Offline = 0x00,
   Online = 0x01,
+  Away = 0x02,
 };
 
-// Wire format Payload (39B):
-// Name(32B, null-padded) | TcpPort(2B, BE) | Status(1B) | PeerId(4B, BE)
+// Wire format Payload (9-41B):
+// Name(2B len + <=32B) | TcpPort(2B, BE) | Status(1B) | PeerId(4B, BE)
 class DiscoveryPacket : public Packet {
 public:
   std::string name;
@@ -219,8 +229,8 @@ public:
 ```
 
 > **Lưu ý khi cài đặt (`src/protocol/discovery/DiscoveryPacket.cpp`):**
-> - Ghi và đọc **đúng thứ tự**: `name (32B)` → `tcpPort (2B)` → `status (1B)` → `peerId (4B)`.
-> - Trong `decodePayload`: validate `status` là `Offline` hoặc `Online`; nếu bất kỳ lệnh `read*` nào trả `false` thì trả `false` ngay.
+> - Ghi và đọc **đúng thứ tự**: `name (2B len + <=32B)` → `tcpPort (2B)` → `status (1B)` → `peerId (4B)`.
+> - Trong `decodePayload`: validate `name` không dài quá `DISCOVERY_NAME_SIZE`, `status` là `Offline`, `Online`, hoặc `Away`; nếu bất kỳ lệnh `read*` nào trả `false` thì trả `false` ngay.
 
 ---
 

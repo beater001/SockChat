@@ -35,24 +35,33 @@ struct DiscoveryConfig
   int peerTimeoutSec = 10;     // Xóa sau 10s không có tín hiệu
 };
 
+// Callbacks are invoked on DiscoveryService background worker threads without
+// holding internal locks. Implementations must not call start(), stop(), or
+// destroy this DiscoveryService from inside a callback, and should not throw
+// (any thrown exceptions are caught and ignored).
 struct DiscoveryCallbacks
 {
   std::function<void(const PeerInfo &)> onPeerOnline;
   std::function<void(const PeerInfo &)> onPeerOffline;
   std::function<void(const PeerInfo &)> onPeerStatusChanged;
+  std::function<void(const std::string &)> onError;
 };
 
 class DiscoveryService
 {
 private:
+  bool startLocked();
+  void stopLocked();
+
   // 2 luồng chạy song song
   void listenLoop();      // Nghe UDP liên tục (timeout 500ms)
   void maintenanceLoop(); // Gửi announce 3s/lần + dọn peer quá hạn 10s
 
   // Xử lý gói tin
-  void sendPresence(PeerStatus status);
+  bool sendPresence(PeerStatus status);
   void handleIncomingPacket(const SockAddr &sender, const std::uint8_t *data,
                             std::size_t len);
+  void reportError(const std::string &msg);
 
   // Thao tác trên Sổ điểm danh (đều khóa bằng peersMutex_)
   void upsertPeer(const PeerInfo &info);
@@ -68,6 +77,7 @@ private:
   UdpSocket sendSock_;
   SockAddr broadcastAddr_;
 
+  mutable std::mutex lifecycleMutex_;
   std::atomic<bool> running_{false};
   std::thread listenThread_;
   std::thread maintenanceThread_;
@@ -94,11 +104,15 @@ public:
   DiscoveryService &operator=(const DiscoveryService &) = delete;
 
   // API công khai cho tầng CLI / TCP gọi
+  // start() and stop() are thread-safe and serialized via lifecycleMutex_.
+  // stop() clears the tracked peer table after worker threads join.
   bool start();
   void stop();
   bool isRunning() const noexcept;
 
   std::uint32_t localPeerId() const noexcept;
+  // Returns all currently known active peers (including PeerStatus::Away),
+  // sorted deterministically by (name, peerId).
   std::vector<PeerInfo> getOnlinePeers() const;
 
   void setCallbacks(DiscoveryCallbacks callbacks);

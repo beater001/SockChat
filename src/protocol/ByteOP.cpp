@@ -1,3 +1,4 @@
+#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -16,11 +17,21 @@ ByteRead::ByteRead(const void *data, std::size_t size) noexcept {
   size_ = size;
 }
 
+std::size_t ByteRead::offset() const noexcept { return offset_; }
+
 std::size_t ByteRead::remaining() const noexcept {
   if (data_ == nullptr)
     return 0;
   return size_ - offset_;
 }
+
+bool ByteRead::skip(std::size_t len) {
+  if (remaining() < len)
+    return false;
+  offset_ += len;
+  return true;
+}
+
 bool ByteRead::readU8(std::uint8_t &out) {
   return readBytes(&out, sizeof(out));
 }
@@ -34,6 +45,17 @@ bool ByteRead::readU32(std::uint32_t &out) {
   if (!readBytes(&out, sizeof(out)))
     return false;
   out = ntohl(out);
+  return true;
+}
+bool ByteRead::readU64(std::uint64_t &out) {
+  const std::size_t savedOffset = offset_;
+  std::uint32_t hi = 0;
+  std::uint32_t lo = 0;
+  if (!readU32(hi) || !readU32(lo)) {
+    offset_ = savedOffset;
+    return false;
+  }
+  out = (static_cast<std::uint64_t>(hi) << 32) | static_cast<std::uint64_t>(lo);
   return true;
 }
 bool ByteRead::readBytes(void *dst, std::size_t len) {
@@ -72,6 +94,10 @@ void ByteWrite::writeU32(std::uint32_t value) {
   value = htonl(value);
   writeBytes(&value, sizeof(value));
 }
+void ByteWrite::writeU64(std::uint64_t value) {
+  writeU32(static_cast<std::uint32_t>(value >> 32));
+  writeU32(static_cast<std::uint32_t>(value & 0xFFFFFFFFu));
+}
 
 void ByteWrite::writeString(const std::string &str) {
   // Dùng toán tử ? : thay vì std::min để tránh đụng macro min() của winsock2.h trên Windows
@@ -82,6 +108,7 @@ void ByteWrite::writeString(const std::string &str) {
 
 
 void ByteWrite::writeBytes(const void *data, std::size_t len) {
+  assert(len == 0 || data != nullptr);
   if (data == nullptr || len == 0) {
     return;
   }

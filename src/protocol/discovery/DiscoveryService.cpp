@@ -21,7 +21,17 @@ std::string sanitizePeerName(const std::string &raw) {
   }
   return out.empty() ? "Anonymous" : out;
 }
+
+template <typename Fn, typename Arg>
+void invokeSafe(const Fn &fn, const Arg &arg) noexcept {
+  if (!fn)
+    return;
+  try {
+    fn(arg);
+  } catch (...) {
+  }
 }
+} // namespace
 DiscoveryService::DiscoveryService(DiscoveryConfig config)
     : config_(std::move(config)) {
   if (config_.localName.empty())
@@ -45,26 +55,31 @@ std::uint32_t DiscoveryService::generatePeerId() {
   return dist(rng);
 }
 
-bool DiscoveryService::start(){
-  if (running_.load()){
+bool DiscoveryService::start() {
+  std::lock_guard<std::mutex> lock(lifecycleMutex_);
+  return startLocked();
+}
+
+bool DiscoveryService::startLocked() {
+  if (running_.load()) {
     return true;
   }
-  if (listenThread_.joinable() || maintenanceThread_.joinable()){
-    stop();
+  if (listenThread_.joinable() || maintenanceThread_.joinable()) {
+    stopLocked();
   }
-  broadcastAddr_ = SockAddr(config_.broadcastIp,config_.udpPort,AF_INET);
-  if (!broadcastAddr_.isValid()){
+  broadcastAddr_ = SockAddr(config_.broadcastIp, config_.udpPort, AF_INET);
+  if (!broadcastAddr_.isValid()) {
     return false;
   }
-  if (!listenSock_.createListener(config_.udpPort)){
+  if (!listenSock_.createListener(config_.udpPort)) {
     listenSock_.closeSocket();
     return false;
   }
-  if (!listenSock_.setRecvTimeoutMs(500)){
+  if (!listenSock_.setRecvTimeoutMs(500)) {
     listenSock_.closeSocket();
     return false;
   }
-  if (!sendSock_.openSocket(AF_INET) || !sendSock_.setBroadcast(true)){
+  if (!sendSock_.openSocket(AF_INET) || !sendSock_.setBroadcast(true)) {
     sendSock_.closeSocket();
     listenSock_.closeSocket();
     return false;
@@ -73,27 +88,31 @@ bool DiscoveryService::start(){
     std::lock_guard<std::mutex> lock(peersMutex_);
     peers_.clear();
   }
-  if (localPeerId_ == 0){
+  if (localPeerId_ == 0) {
     localPeerId_ = generatePeerId();
   }
   running_.store(true);
   sendPresence(localStatus_.load());
-  listenThread_  = std::thread(&DiscoveryService::listenLoop,this);
+  listenThread_ = std::thread(&DiscoveryService::listenLoop, this);
   maintenanceThread_ = std::thread(&DiscoveryService::maintenanceLoop, this);
   return true;
 }
 
+void DiscoveryService::stop() {
+  std::lock_guard<std::mutex> lock(lifecycleMutex_);
+  stopLocked();
+}
 
-void DiscoveryService::stop(){
-  const bool wasRunning  = running_.exchange(false);
-  if (wasRunning){
+void DiscoveryService::stopLocked() {
+  const bool wasRunning = running_.exchange(false);
+  if (wasRunning) {
     sendPresence(PeerStatus::Offline);
   }
   cv_.notify_all();
-  if (maintenanceThread_.joinable()){
+  if (maintenanceThread_.joinable()) {
     maintenanceThread_.join();
   }
-  if (listenThread_.joinable()){
+  if (listenThread_.joinable()) {
     listenThread_.join();
   }
   {
@@ -101,6 +120,10 @@ void DiscoveryService::stop(){
     sendSock_.closeSocket();
   }
   listenSock_.closeSocket();
+  {
+    std::lock_guard<std::mutex> lock(peersMutex_);
+    peers_.clear();
+  }
 }
 
 
@@ -146,26 +169,53 @@ std::vector<PeerInfo> DiscoveryService::getOnlinePeers() const {
   return list;
 }
 
-void DiscoveryService::sendPresence(PeerStatus status) {
+bool DiscoveryService::sendPresence(PeerStatus status) {
   DiscoveryPacket pkt;
   pkt.name = config_.localName;
   pkt.tcpPort = config_.localTcpPort;
   pkt.status = status;
   pkt.peerId = localPeerId_;
-  const std::vector<std::uint8_t> bytes = pkt.serialize();
-  if (bytes.empty())
-    return;
-  std::lock_guard<std::mutex> lock(sendMutex_);
-  if (!sendSock_.isValid())
-    return;
-  if (status != PeerStatus::Offline && !running_.load())
-    return;
-  if (sendSock_.sendTo(broadcastAddr_, bytes.data(), bytes.size()) ==
-          SOCK_ERROR &&
-      config_.broadcastIp == "255.255.255.255") {
-    SockAddr loBcast("127.255.255.255", config_.udpPort, AF_INET);
-    sendSock_.sendTo(loBcast, bytes.data(), bytes.size());
+  std::vector<std::uint8_t> bytes;
+  if (!pkt.serializeTo(bytes)) {
+    reportError("Failed to serialize DiscoveryPacket");
+    return false;
   }
+  bool sent = false;
+  int lastErr = 0;
+  {
+    std::lock_guard<std::mutex> lock(sendMutex_);
+    if (!sendSock_.isValid())
+      return false;
+    if (status != PeerStatus::Offline && !running_.load())
+      return false;
+    if (sendSock_.sendTo(broadcastAddr_, bytes.data(), bytes.size()) !=
+        SOCK_ERROR) {
+      sent = true;
+    } else if (config_.broadcastIp == "255.255.255.255") {
+      SockAddr loBcast("127.255.255.255", config_.udpPort, AF_INET);
+      if (sendSock_.sendTo(loBcast, bytes.data(), bytes.size()) != SOCK_ERROR) {
+        sent = true;
+      } else {
+        lastErr = sendSock_.lastError();
+      }
+    } else {
+      lastErr = sendSock_.lastError();
+    }
+  }
+  if (!sent && status != PeerStatus::Offline) {
+    reportError("UDP broadcast send failed (err=" + std::to_string(lastErr) +
+                ")");
+  }
+  return sent;
+}
+
+void DiscoveryService::reportError(const std::string &msg) {
+  std::function<void(const std::string &)> errCb;
+  {
+    std::lock_guard<std::mutex> lock(callbacksMutex_);
+    errCb = callbacks_.onError;
+  }
+  invokeSafe(errCb, msg);
 }
 
 
@@ -259,10 +309,10 @@ void DiscoveryService::upsertPeer(const PeerInfo &info) {
     std::lock_guard<std::mutex> lock(callbacksMutex_);
     cbCopy = callbacks_;
   }
-  if (isNew && cbCopy.onPeerOnline)
-    cbCopy.onPeerOnline(info);
-  else if (statusChanged && cbCopy.onPeerStatusChanged)
-    cbCopy.onPeerStatusChanged(info);
+  if (isNew)
+    invokeSafe(cbCopy.onPeerOnline, info);
+  else if (statusChanged)
+    invokeSafe(cbCopy.onPeerStatusChanged, info);
 }
 
 
@@ -286,8 +336,7 @@ void DiscoveryService::removePeer(std::uint32_t peerId) {
     std::lock_guard<std::mutex> lock(callbacksMutex_);
     cbCopy = callbacks_;
   }
-  if (cbCopy.onPeerOffline)
-    cbCopy.onPeerOffline(removed);
+  invokeSafe(cbCopy.onPeerOffline, removed);
 }
 void DiscoveryService::cleanupExpiredPeers() {
   std::vector<PeerInfo> expired;
@@ -315,6 +364,6 @@ void DiscoveryService::cleanupExpiredPeers() {
   }
   if (cbCopy.onPeerOffline) {
     for (const auto &peer : expired)
-      cbCopy.onPeerOffline(peer);
+      invokeSafe(cbCopy.onPeerOffline, peer);
   }
 }

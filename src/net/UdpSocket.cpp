@@ -41,20 +41,19 @@ bool UdpSocket::createListener(std::uint16_t port) {
   if (!openSocket(AF_INET))
     return false;
 
-  auto failAndClose = [this]() {
-    int err = getLastNetError();
+  auto closeWithError = [this](int err) {
     closeSocket();
     lastError_ = err;
     return false;
   };
 
   if (!setReuseAddr(true))
-    return failAndClose();
+    return closeWithError(lastError_);
 
   SockAddr bindAddr = SockAddr::any(port, AF_INET);
   if (::bind(fd_, bindAddr.getPointerAddr(), bindAddr.getAddrSize()) ==
       SOCK_ERROR) {
-    return failAndClose();
+    return closeWithError(getLastNetError());
   }
 
   lastError_ = 0;

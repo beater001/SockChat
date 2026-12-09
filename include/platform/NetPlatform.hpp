@@ -20,6 +20,7 @@ using NetResult = std::ptrdiff_t;
   constexpr int NET_SEND_FLAGS = 0;
   constexpr int NET_ERR_BADF = WSAENOTSOCK;
   constexpr int NET_ERR_INVAL = WSAEINVAL;
+  constexpr int NET_ERR_TIMEDOUT = WSAETIMEDOUT;
   #ifndef SIO_UDP_CONNRESET
     #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
   #endif
@@ -32,6 +33,10 @@ using NetResult = std::ptrdiff_t;
   inline void netCloseSocket(SocketHandle s) {
     if (s != INVALID_SOCK)
       closesocket(s);
+  }
+  inline void netShutdownSocket(SocketHandle s) {
+    if (s != INVALID_SOCK)
+      ::shutdown(s, SD_BOTH);
   }
   inline int getLastNetError() { return WSAGetLastError(); }
   inline bool netIsInterrupted(int err) { return err == WSAEINTR; }
@@ -75,6 +80,67 @@ using NetResult = std::ptrdiff_t;
     return setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
                       reinterpret_cast<const char *>(&tv), sizeof(tv)) == 0;
   }
+  inline bool netSetSendTimeoutMs(SocketHandle s, int timeoutMs) {
+    if (timeoutMs < 0)
+      return false;
+    DWORD tv = static_cast<DWORD>(timeoutMs);
+    return setsockopt(s, SOL_SOCKET, SO_SNDTIMEO,
+                      reinterpret_cast<const char *>(&tv), sizeof(tv)) == 0;
+  }
+  inline bool netSetNoDelay(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
+    return setsockopt(s, IPPROTO_TCP, TCP_NODELAY,
+                      reinterpret_cast<const char *>(&yes), sizeof(yes)) == 0;
+  }
+  inline bool netGetSocketError(SocketHandle s, int &outErr) {
+    int err = 0;
+    int len = sizeof(err);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, reinterpret_cast<char *>(&err),
+                   &len) != 0) {
+      return false;
+    }
+    outErr = err;
+    return true;
+  }
+  inline int netWaitReadable(SocketHandle s, int timeoutMs) {
+    if (s == INVALID_SOCK)
+      return -1;
+    fd_set readSet;
+    FD_ZERO(&readSet);
+    FD_SET(s, &readSet);
+    timeval tv{};
+    timeval *tvPtr = nullptr;
+    if (timeoutMs >= 0) {
+      tv.tv_sec = timeoutMs / 1000;
+      tv.tv_usec = (timeoutMs % 1000) * 1000;
+      tvPtr = &tv;
+    }
+    int rc = ::select(0, &readSet, nullptr, nullptr, tvPtr);
+    if (rc > 0)
+      return 1;
+    return (rc == 0) ? 0 : -1;
+  }
+  inline int netWaitConnect(SocketHandle s, int timeoutMs) {
+    if (s == INVALID_SOCK)
+      return -1;
+    fd_set writeSet;
+    fd_set exceptSet;
+    FD_ZERO(&writeSet);
+    FD_ZERO(&exceptSet);
+    FD_SET(s, &writeSet);
+    FD_SET(s, &exceptSet);
+    timeval tv{};
+    timeval *tvPtr = nullptr;
+    if (timeoutMs >= 0) {
+      tv.tv_sec = timeoutMs / 1000;
+      tv.tv_usec = (timeoutMs % 1000) * 1000;
+      tvPtr = &tv;
+    }
+    int rc = ::select(0, nullptr, &writeSet, &exceptSet, tvPtr);
+    if (rc > 0)
+      return 1;
+    return (rc == 0) ? 0 : -1;
+  }
   inline NetResult netRecv(SocketHandle s, void *buf, std::size_t len,
                            int flags = 0) {
     int safeLen = static_cast<int>(std::min<std::size_t>(len, INT_MAX));
@@ -104,10 +170,13 @@ using NetResult = std::ptrdiff_t;
 #else
   #include <arpa/inet.h>
   #include <cerrno>
+  #include <chrono>
   #include <csignal>
   #include <fcntl.h>
   #include <netdb.h>
   #include <netinet/in.h>
+  #include <netinet/tcp.h>
+  #include <poll.h>
   #include <sys/socket.h>
   #include <sys/time.h>
   #include <sys/types.h>
@@ -118,6 +187,7 @@ using NetResult = std::ptrdiff_t;
   constexpr int SOCK_ERROR = -1;
   constexpr int NET_ERR_BADF = EBADF;
   constexpr int NET_ERR_INVAL = EINVAL;
+  constexpr int NET_ERR_TIMEDOUT = ETIMEDOUT;
 
   #ifdef MSG_NOSIGNAL
     constexpr int NET_SEND_FLAGS = MSG_NOSIGNAL;
@@ -133,6 +203,10 @@ using NetResult = std::ptrdiff_t;
   inline void netCloseSocket(SocketHandle s) {
     if (s != INVALID_SOCK)
       close(s);
+  }
+  inline void netShutdownSocket(SocketHandle s) {
+    if (s != INVALID_SOCK)
+      ::shutdown(s, SHUT_RDWR);
   }
   inline int getLastNetError() { return errno; }
   inline bool netIsInterrupted(int err) { return err == EINTR; }
@@ -186,6 +260,65 @@ using NetResult = std::ptrdiff_t;
     tv.tv_sec = timeoutMs / 1000;
     tv.tv_usec = (timeoutMs % 1000) * 1000;
     return setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) == 0;
+  }
+  inline bool netSetSendTimeoutMs(SocketHandle s, int timeoutMs) {
+    if (timeoutMs < 0)
+      return false;
+    struct timeval tv{};
+    tv.tv_sec = timeoutMs / 1000;
+    tv.tv_usec = (timeoutMs % 1000) * 1000;
+    return setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) == 0;
+  }
+  inline bool netSetNoDelay(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
+    return setsockopt(s, IPPROTO_TCP, TCP_NODELAY, &yes, sizeof(yes)) == 0;
+  }
+  inline bool netGetSocketError(SocketHandle s, int &outErr) {
+    int err = 0;
+    socklen_t len = sizeof(err);
+    if (getsockopt(s, SOL_SOCKET, SO_ERROR, &err, &len) != 0)
+      return false;
+    outErr = err;
+    return true;
+  }
+  inline int netWaitEvent(SocketHandle s, short events, int timeoutMs) {
+    if (s == INVALID_SOCK)
+      return -1;
+    const auto deadline =
+        (timeoutMs >= 0)
+            ? std::chrono::steady_clock::now() +
+                  std::chrono::milliseconds(timeoutMs)
+            : std::chrono::steady_clock::time_point{};
+    for (;;) {
+      int remainingMs = -1;
+      if (timeoutMs >= 0) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= deadline)
+          return 0;
+        remainingMs = static_cast<int>(
+            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
+                .count());
+        if (remainingMs == 0 && timeoutMs > 0)
+          remainingMs = 1;
+      }
+      pollfd pfd{};
+      pfd.fd = s;
+      pfd.events = events;
+      const int rc = ::poll(&pfd, 1, remainingMs);
+      if (rc > 0)
+        return 1;
+      if (rc == 0)
+        return 0;
+      if (errno == EINTR)
+        continue;
+      return -1;
+    }
+  }
+  inline int netWaitReadable(SocketHandle s, int timeoutMs) {
+    return netWaitEvent(s, POLLIN, timeoutMs);
+  }
+  inline int netWaitConnect(SocketHandle s, int timeoutMs) {
+    return netWaitEvent(s, POLLOUT, timeoutMs);
   }
   inline NetResult netRecv(SocketHandle s, void *buf, std::size_t len,
                            int flags = 0) {

@@ -74,6 +74,32 @@ bool Socket::setRecvTimeoutMs(int timeoutMs) {
   });
 }
 
+bool Socket::setSendTimeoutMs(int timeoutMs) {
+  return runSocketOption(fd_, lastError_, [timeoutMs](SocketHandle s) {
+    return netSetSendTimeoutMs(s, timeoutMs);
+  });
+}
+
+int Socket::waitReadable(int timeoutMs) const noexcept {
+  if (fd_ == INVALID_SOCK) {
+    lastError_ = NET_ERR_BADF;
+    return -1;
+  }
+  const int res = netWaitReadable(fd_, timeoutMs);
+  if (res < 0) {
+    lastError_ = getLastNetError();
+    return -1;
+  }
+  lastError_ = 0;
+  return res;
+}
+
+void Socket::shutdownSocket() noexcept {
+  if (fd_ != INVALID_SOCK) {
+    netShutdownSocket(fd_);
+  }
+}
+
 int Socket::lastError() const noexcept { return lastError_; }
 
 SocketHandle Socket::nativeSocket() const noexcept { return fd_; }

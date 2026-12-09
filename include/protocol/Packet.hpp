@@ -12,11 +12,17 @@ inline constexpr std::uint32_t MAX_PACKET_PAYLOAD_SIZE = 1024 * 1024; // 1 MB
 
 enum class PacketType : std::uint8_t {
   Discovery = 0x01,
-  // Chừa sẵn cho giai đoạn TCP:
+  // TCP Chat:
   ChatMessage = 0x10,
+  ChatHello = 0x11,
+  ChatHelloAck = 0x12,
+  ChatBye = 0x13,
+  // TCP File Transfer:
   FileMeta = 0x20,
   FileChunk = 0x21,
   FileAck = 0x22,
+  FileEnd = 0x23,
+  FileCancel = 0x24,
 };
 
 struct PacketHeader {
@@ -35,6 +41,10 @@ public:
 
   // Wire format: Magic(2B:'S','C') | Version(1B) | Type(1B) | PayloadLen(4B,
   // BE) | Payload(NB)
+  // Returns false and clears outBuf if payload exceeds MAX_PACKET_PAYLOAD_SIZE.
+  bool serializeTo(std::vector<std::uint8_t> &outBuf) const;
+
+  // Returns empty vector if payload exceeds MAX_PACKET_PAYLOAD_SIZE.
   std::vector<std::uint8_t> serialize() const;
 
   static void encodeHeader(ByteWrite &out, PacketType type,

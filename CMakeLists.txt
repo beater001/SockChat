@@ -6,8 +6,12 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
+# Build configuration options:
+# - SOCKCHAT_BUILD_TESTS:    Build automated unit/integration tests under tests/test_*.cpp
+# - SOCKCHAT_BUILD_EXAMPLES: Build standalone example programs under examples/
+# - SOCKCHAT_SANITIZER:      Sanitizer mode: NONE, ASAN, TSAN
 option(SOCKCHAT_BUILD_TESTS "Build automated tests under tests/test_*.cpp" ON)
-option(SOCKCHAT_BUILD_DEMOS "Build local demo executables under tests/" ON)
+option(SOCKCHAT_BUILD_EXAMPLES "Build example executables under examples/" ON)
 
 set(SOCKCHAT_SANITIZER
     "NONE"
@@ -57,31 +61,45 @@ if(WIN32)
 endif()
 sockchat_configure_target(sockchat_net)
 
-# 1. Protocol layer (ByteOP, Packet, discovery/, and future chat/, file/)
+# 2. Protocol layer (ByteOP, Packet, TcpPacketIO, TcpAcceptor, discovery/, chat/, file/)
 add_library(
   sockchat_protocol STATIC
-  src/protocol/ByteOP.cpp src/protocol/Packet.cpp
+  src/protocol/ByteOP.cpp
+  src/protocol/Packet.cpp
+  src/protocol/TcpPacketIO.cpp
+  src/protocol/TcpAcceptor.cpp
   src/protocol/discovery/DiscoveryPacket.cpp
   src/protocol/discovery/DiscoveryService.cpp
-  # Phase 3: add chat/ and file/ .cpp sources here
-)
+  src/protocol/chat/ChatPacket.cpp
+  src/protocol/chat/ChatService.cpp
+  src/protocol/file/FilePacket.cpp
+  src/protocol/file/FileTransferService.cpp)
 target_link_libraries(sockchat_protocol PUBLIC sockchat_net Threads::Threads)
 sockchat_configure_target(sockchat_protocol)
 
-# 1. Main application (auto-enabled once src/main.cpp exists)
+# 3. Console UI layer
+add_library(sockchat_ui STATIC src/ui/ConsoleUI.cpp)
+target_include_directories(sockchat_ui
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(sockchat_ui PUBLIC Threads::Threads)
+sockchat_configure_target(sockchat_ui)
+
+# 4. Main application
 if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
   add_executable(sockchat src/main.cpp)
-  target_link_libraries(sockchat PRIVATE sockchat_protocol)
+  target_link_libraries(sockchat PRIVATE sockchat_protocol sockchat_ui)
   sockchat_configure_target(sockchat)
 endif()
 
-# 1. Local test and demo targets under tests/ (guarded because tests/ is
-#   gitignored)
+# 5. Automated tests under tests/test_*.cpp
 enable_testing()
 
 if(SOCKCHAT_BUILD_TESTS)
   file(GLOB SOCKCHAT_TEST_SOURCES CONFIGURE_DEPENDS
        "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_*.cpp")
+  if(NOT SOCKCHAT_TEST_SOURCES)
+    message(WARNING "SOCKCHAT_BUILD_TESTS=ON, but no tests/test_*.cpp found.")
+  endif()
   foreach(test_src IN LISTS SOCKCHAT_TEST_SOURCES)
     get_filename_component(test_name "${test_src}" NAME_WE)
     add_executable(${test_name} "${test_src}")
@@ -91,22 +109,11 @@ if(SOCKCHAT_BUILD_TESTS)
   endforeach()
 endif()
 
-if(SOCKCHAT_BUILD_DEMOS)
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/discovery_demo.cpp")
-    add_executable(discovery_demo tests/discovery_demo.cpp)
+# 6. Example executables under examples/
+if(SOCKCHAT_BUILD_EXAMPLES)
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/examples/discovery_demo.cpp")
+    add_executable(discovery_demo examples/discovery_demo.cpp)
     target_link_libraries(discovery_demo PRIVATE sockchat_protocol)
     sockchat_configure_target(discovery_demo)
-  endif()
-
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/chat_demo.cpp")
-    add_executable(chat_demo tests/chat_demo.cpp)
-    target_link_libraries(chat_demo PRIVATE sockchat_protocol)
-    sockchat_configure_target(chat_demo)
-  endif()
-
-  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/chatdemo.cpp")
-    add_executable(chatdemo tests/chatdemo.cpp)
-    target_link_libraries(chatdemo PRIVATE sockchat_protocol)
-    sockchat_configure_target(chatdemo)
   endif()
 endif()
