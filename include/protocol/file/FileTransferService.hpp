@@ -19,6 +19,8 @@ struct FileTransferConfig {
   std::size_t chunkSize = DEFAULT_FILE_CHUNK_SIZE;
   int connectTimeoutMs = 5000;
   int ackTimeoutMs = 10000;
+  // Maximum time to wait for the next packet while receiving a file.
+  int receiveTimeoutMs = 30000;
 };
 
 // All callbacks are invoked outside internal mutexes. Implementations must not
@@ -71,23 +73,29 @@ public:
                      std::string &outError);
 
   // Handles an incoming file connection on TcpAcceptor's receiver thread:
-  // 1. Sanitizes meta.fileName and reserves unique path in downloadsDir (+ ".part").
+  // 1. Sanitizes meta.fileName and reserves unique path in downloadsDir (+
+  // ".part").
   // 2. Streams FileChunk packets verifying transferId & sequential offset,
   //    writing bytes and updating Crc32.
   // 3. On FileEnd: checks receivedBytes == meta.fileSize == end.totalBytes and
-  //    crc32 match; closes file and renames .part -> finalPath; sends FileAck::Ok.
-  // 4. On any I/O, size, CRC, timeout, FileCancel, or shutdown error: closes and
-  //    deletes the .part file, sends appropriate FileAck, and invokes onReceiveFailed.
+  //    crc32 match; closes file and renames .part -> finalPath; sends
+  //    FileAck::Ok.
+  // 4. On any I/O, size, CRC, timeout, FileCancel, or shutdown error: closes
+  //    and deletes the .part file, sends appropriate FileAck, and invokes
+  //    onReceiveFailed.
   void handleAcceptedFileConnection(std::shared_ptr<TcpSocket> sock,
                                     const std::string &remoteIp,
                                     const FileMetaPacket &meta);
 
   // Phase 1 of shutdown: sets running_ = false and calls shutdownSocket() on
-  // all active outgoing/incoming file sockets so in-flight transfers abort cleanly.
+  // all active outgoing/incoming file sockets so in-flight transfers abort
+  // cleanly.
   void beginShutdown();
 
   // Phase 2 of shutdown: calls beginShutdown() and joins all outgoing sender
-  // threads. (Incoming receiver threads are joined by TcpAcceptor::stop().)
+  // threads. Incoming receiver threads are owned and joined by
+  // TcpAcceptor::stop(), so callers must invoke beginShutdown() before stopping
+  // the acceptor to unblock in-flight receives.
   void stop();
 
   // Strips directory components ("../", "/", "\\") and unsafe characters,
@@ -103,8 +111,29 @@ private:
     std::atomic<bool> done{false};
   };
 
+  struct SendJob {
+    PeerInfo target;
+    std::string filePath;
+    std::string cleanName;
+    std::uint64_t fileSize = 0;
+    std::uint64_t transferId = 0;
+  };
+
+  struct ReceiveOutcome {
+    std::string finalPath;
+    std::uint64_t receivedBytes = 0;
+    FileAckStatus ackStatus = FileAckStatus::IoError;
+    std::string message;
+  };
+
+  FileTransferCallbacks getCallbacksSnapshot() const;
+  void runSendTransfer(std::shared_ptr<WorkerSlot> slot, SendJob job);
+  bool runSendProtocol(TcpSocket &sock, const SendJob &job,
+                       std::string &outError);
+  bool runReceiveProtocol(const TcpSocket &sock, const FileMetaPacket &meta,
+                          ReceiveOutcome &out);
   void registerActiveSocket(const std::shared_ptr<TcpSocket> &sock);
-  void unregisterActiveSocket(const std::shared_ptr<TcpSocket> &sock);
+  void closeActiveSocket(const std::shared_ptr<TcpSocket> &sock);
   void reapFinishedWorkers();
 
   FileTransferConfig config_;
@@ -113,6 +142,8 @@ private:
 
   mutable std::mutex callbacksMutex_;
   FileTransferCallbacks callbacks_;
+
+  std::mutex downloadsMutex_;
 
   std::mutex activeSocksMutex_;
   std::vector<std::shared_ptr<TcpSocket>> activeSocks_;
