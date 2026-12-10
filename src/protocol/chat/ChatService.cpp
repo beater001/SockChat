@@ -6,6 +6,23 @@
 #include <utility>
 #include <vector>
 
+// ============================================================================
+// ChatService — Quản lý toàn bộ phiên trò chuyện TCP, Lịch sử & Tin chưa đọc
+// ============================================================================
+// Những cơ chế hay nhất để giải thích khi giảng viên hỏi sâu về ChatService:
+// 1. Tái sử dụng kết nối (Connection Reuse):
+//    - Mỗi người bạn (peerId) có 1 hồ sơ `ChatSession` lưu trong bảng `sessions_`.
+//    - Nếu 2 bên đã mở sẵn socket `activeSock`, khi người dùng gõ `/chat` chuyển qua lại
+//      giữa nhiều người, hệ thống dùng lại luôn socket đó chứ KHÔNG tạo kết nối TCP mới!
+// 2. Xử lý 2 máy cùng bấm `/chat` vào nhau một lúc (Simultaneous Connect Race):
+//    - Nếu trong lúc mình đang bắt tay gọi đi mà bên kia đã kịp kết nối đến trước,
+//      `openChat()` thấy `sessionPtr->activeSock` đã có sẵn sẽ tự đóng socket thừa của mình.
+//    - Khi 1 luồng đọc kết thúc, nó chỉ xóa `session->activeSock` NẾU con trỏ đó vẫn đúng là
+//      socket của chính nó (`it->second->activeSock == sock`), tránh xóa nhầm kết nối mới!
+// 3. Thứ tự khóa Mutex chống Deadlock:
+//    - Không bao giờ giữ `sessionsMutex_` trong lúc đang gọi hàm gửi mạng (`sendPacket`)
+//      hoặc gọi callback ra giao diện `ConsoleUI`. Luôn lấy snapshot con trỏ ra ngoài rồi mới gửi!
+
 ChatService::ChatService(ChatConfig config) : config_(std::move(config)) {}
 
 ChatService::~ChatService() {
@@ -17,6 +34,7 @@ void ChatService::setCallbacks(ChatCallbacks callbacks) {
     callbacks_ = std::move(callbacks);
 }
 
+// Mở mới hoặc chuyển sang cuộc trò chuyện với `peer` (khi người dùng gõ /chat <tên|số>).
 ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
     ChatOpenResult res;
     if (!running_.load()) {
@@ -30,6 +48,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
         return res;
     }
 
+    // Bước 1: Kiểm tra xem với peer này đã có sẵn đường dây TCP nào đang mở chưa.
     bool hasValidSocket = false;
     bool reusedConnection = false;
     {
@@ -47,6 +66,8 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
         }
     }
 
+    // Bước 2: Nếu chưa có kết nối -> chủ động gọi TCP sang máy bạn và thực hiện bắt tay 2 bước
+    //         (Gửi ChatHello -> Chờ nhận ChatHelloAck trong vòng 5 giây).
     if (!hasValidSocket) {
         auto sock = std::make_shared<TcpSocket>();
         const SockAddr targetAddr(peer.ip, peer.tcpPort, AF_INET);
@@ -57,7 +78,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
             res.errorMessage = "Failed to connect to peer.";
             return res;
         }
-        sock->setNoDelay(true);
+        sock->setNoDelay(true); // Gửi tin nhắn chat đi ngay không gom trễ
 
         ChatHelloPacket hello;
         hello.peerId = config_.localPeerId;
@@ -100,6 +121,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
             resolvedName = "Peer#" + std::to_string(peer.peerId);
         }
 
+        // Lưu socket mới vào bảng phiên chat (nếu chưa bị kết nối chiều đến gắn vào trước).
         bool shouldSpawnWorker = false;
         {
             std::lock_guard<std::mutex> lock(sessionsMutex_);
@@ -123,6 +145,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
             }
         }
 
+        // Tạo 1 luồng riêng chuyên ngồi nghe tin nhắn trả về trên kết nối vừa mở.
         if (shouldSpawnWorker) {
             reapFinishedWorkers();
             std::uint32_t targetId = peer.peerId;
@@ -138,6 +161,9 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
         }
     }
 
+    // Bước 3: Đặt peer này làm người đang chat hiện tại (currentPartnerId_),
+    //         rút toàn bộ các dòng tin nhắn chưa đọc (unreadCount dòng cuối trong history)
+    //         trả ra cho UI in lại, rồi đặt unreadCount về 0.
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
         auto it = sessions_.find(peer.peerId);
@@ -165,6 +191,11 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
     return res;
 }
 
+// Xử lý kết nối chat chiều ĐẾN (được TcpAcceptor chuyển giao sau khi đọc gói ChatHello).
+// Hàm này chạy trực tiếp trên luồng receiver của TcpAcceptor:
+// 1. Lưu socket vào ChatSession trước (đóng socket cũ nếu có).
+// 2. Gửi trả gói xác nhận ChatHelloAck dưới khóa sendMutex.
+// 3. Đi vào vòng lặp runConnectionLoop() chờ đọc tin nhắn cho tới khi ngắt kết nối.
 void ChatService::handleAcceptedChatConnection(std::shared_ptr<TcpSocket> sock,
                                                const std::string &remoteIp,
                                                const ChatHelloPacket &hello) {
@@ -229,6 +260,8 @@ void ChatService::handleAcceptedChatConnection(std::shared_ptr<TcpSocket> sock,
     runConnectionLoop(sock, hello.peerId, sanitizedName);
 }
 
+// Gửi 1 dòng tin nhắn văn bản tới người đang chat hiện tại (currentPartnerId_).
+// Chú ý: mở khóa sessionsMutex_ trước rồi mới khóa session->sendMutex để gửi qua mạng.
 bool ChatService::sendMessage(const std::string &text, std::string &outError) {
     std::uint32_t partnerId = 0;
     std::shared_ptr<ChatSession> session;
@@ -276,6 +309,7 @@ bool ChatService::sendMessage(const std::string &text, std::string &outError) {
         return false;
     }
 
+    // Lưu tin nhắn vừa gửi vào lịch sử hội thoại (giới hạn tối đa maxHistoryPerPeer = 500 dòng).
     std::string formattedLine =
         "[" + config_.localName + "] " + sanitizeChatText(text);
     {
@@ -291,6 +325,7 @@ bool ChatService::sendMessage(const std::string &text, std::string &outError) {
     return true;
 }
 
+// Rời phòng chat hiện tại (lệnh /leave): gửi gói tạm biệt ChatBye, đóng socket và xóa currentPartnerId_.
 bool ChatService::leaveCurrentChat(std::string &outPartnerName) {
     outPartnerName.clear();
     std::shared_ptr<ChatSession> session;
@@ -325,6 +360,8 @@ bool ChatService::leaveCurrentChat(std::string &outPartnerName) {
     return true;
 }
 
+// Được gọi tự động khi UDP Discovery phát hiện một máy vừa Offline hoặc mất tín hiệu quá 10 giây:
+// ngắt luôn kết nối TCP với máy đó và báo cho người dùng biết nếu đang chat dở với họ.
 void ChatService::handlePeerOffline(std::uint32_t peerId) {
     std::shared_ptr<TcpSocket> sock;
     std::string partnerName = "Peer#" + std::to_string(peerId);
@@ -363,6 +400,7 @@ void ChatService::handlePeerOffline(std::uint32_t peerId) {
     }
 }
 
+// Lấy thông tin người đang chat hiện tại (phục vụ lệnh /send <file> biết gửi file cho ai).
 bool ChatService::getCurrentPartner(PeerInfo &outPeer) const {
     std::lock_guard<std::mutex> lock(sessionsMutex_);
     if (currentPartnerId_ == 0) {
@@ -380,6 +418,8 @@ bool ChatService::getCurrentPartner(PeerInfo &outPeer) const {
     return true;
 }
 
+// Tìm trong các phiên TCP đang kết nối xem có ai trùng tên `name` không
+// (phòng trường hợp bên kia mở TCP gọi tới mình trước khi gói UDP Discovery của họ kịp bay sang).
 bool ChatService::findActiveSessionByName(const std::string &name,
                                           PeerInfo &outPeer) const {
     std::lock_guard<std::mutex> lock(sessionsMutex_);
@@ -397,6 +437,8 @@ bool ChatService::findActiveSessionByName(const std::string &name,
     return false;
 }
 
+// Pha 1 của quy trình tắt sạch: hạ cờ running_ = false, gửi gói ChatBye cho tất cả bạn đang kết nối
+// rồi gọi shutdownSocket() + closeSocket() để đánh thức mọi luồng đang ngồi chờ trong recvPacket().
 void ChatService::beginShutdown() {
     running_.store(false);
 
@@ -430,6 +472,7 @@ void ChatService::beginShutdown() {
     }
 }
 
+// Pha 2 của quy trình tắt sạch: chờ (join) toàn bộ các luồng nhận tin chiều gọi đi kết thúc hẳn.
 void ChatService::stop() {
     beginShutdown();
 
@@ -447,6 +490,9 @@ void ChatService::stop() {
     }
 }
 
+// Bộ lọc an toàn chống tấn công Terminal Escape Injection:
+// Loại bỏ các mã điều khiển ANSI (như \033[2J xóa sạch màn hình người nhận!) và các ký tự điều khiển
+// (< 32 hoặc 127), trong khi giữ nguyên 100% các byte UTF-8 tiếng Việt (>= 128).
 std::string ChatService::sanitizeChatText(const std::string &raw) {
     std::string cleaned;
     cleaned.reserve(raw.size());
@@ -481,6 +527,14 @@ std::string ChatService::sanitizeChatText(const std::string &raw) {
     return cleaned;
 }
 
+// Vòng lặp chính đọc tin nhắn trên 1 kết nối TCP (dùng chung cho cả chiều gọi đi lẫn chiều gọi đến):
+// - Khi nhận ChatMessage:
+//   + Đưa vào lịch sử `history`.
+//   + Nếu đúng là người mình đang mở khung chat (`currentPartnerId_ == peerId`): báo `isCurrent = true`
+//     để ConsoleUI in trực tiếp `[Tên] nội dung`.
+//   + Nếu là người khác nhắn tới trong lúc mình đang bận: tăng `unreadCount` và báo `isCurrent = false`
+//     để ConsoleUI chỉ hiện thông báo gọn `[*] New message from <Tên> (<N> unread)`.
+// - Khi nhận ChatBye hoặc mất kết nối: dọn dẹp socket của phiên đó và báo sự kiện onPartnerEvent.
 void ChatService::runConnectionLoop(std::shared_ptr<TcpSocket> sock,
                                     std::uint32_t peerId,
                                     const std::string &initialName) {
@@ -591,6 +645,7 @@ void ChatService::runConnectionLoop(std::shared_ptr<TcpSocket> sock,
     }
 }
 
+// Dọn dẹp và join các luồng kết nối gọi đi đã kết thúc trước đó.
 void ChatService::reapFinishedWorkers() {
     decltype(workers_) finishedWorkers;
     {

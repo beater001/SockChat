@@ -7,7 +7,24 @@
 #include <mutex>
 #include <random>
 #include <thread>
+
+// ============================================================================
+// DiscoveryService — Dịch vụ tự động tìm kiếm máy ngang hàng trên LAN (UDP)
+// ============================================================================
+// Kiến trúc đa luồng của DiscoveryService (cực dễ giải thích khi vấn đáp):
+// - Dùng 2 socket UDP tách biệt:
+//   + listenSock_: gắn vào cổng 45454 (có timeout đọc 500ms) để đón gói broadcast.
+//   + sendSock_  : bật cờ SO_BROADCAST để phát loa ra địa chỉ 255.255.255.255:45454.
+// - Dùng 2 luồng nền chạy song song:
+//   1. listenLoop()     : Liên tục nghe UDP, lọc gói rác/gói của chính mình, cập nhật Sổ điểm danh.
+//   2. maintenanceLoop(): Ngủ bằng condition_variable (500ms/nhịp), cứ đủ 3 giây thì phát loa
+//                         Online/Away 1 lần, đồng thời quét xóa những máy đã im lặng quá 10 giây.
+// - Quy tắc chống Deadlock: Mọi callback báo ra UI (onPeerOnline/Offline/StatusChanged)
+//   LUÔN được gọi BÊN NGOÀI khóa `peersMutex_`.
+
 namespace {
+
+// Lọc bỏ các ký tự điều khiển (< 32 hoặc 127) khỏi tên peer nhận từ mạng để tránh phá giao diện console.
 std::string sanitizePeerName(const std::string &raw) {
   std::string out;
   out.reserve(raw.size());
@@ -22,6 +39,7 @@ std::string sanitizePeerName(const std::string &raw) {
   return out.empty() ? "Anonymous" : out;
 }
 
+// Gọi hàm callback an toàn (bọc try-catch để nếu code bên ngoài ném ngoại lệ cũng không làm sập luồng mạng).
 template <typename Fn, typename Arg>
 void invokeSafe(const Fn &fn, const Arg &arg) noexcept {
   if (!fn)
@@ -31,7 +49,10 @@ void invokeSafe(const Fn &fn, const Arg &arg) noexcept {
   } catch (...) {
   }
 }
+
 } // namespace
+
+// Khởi tạo cấu hình mặc định an toàn và sinh ngay mã định danh ngẫu nhiên `localPeerId_`.
 DiscoveryService::DiscoveryService(DiscoveryConfig config)
     : config_(std::move(config)) {
   if (config_.localName.empty())
@@ -42,8 +63,11 @@ DiscoveryService::DiscoveryService(DiscoveryConfig config)
     config_.peerTimeoutSec = 1;
   localPeerId_ = generatePeerId();
 }
+
 DiscoveryService::~DiscoveryService() { stop(); }
 
+// Sinh mã PeerId 32-bit ngẫu nhiên (khác 0) kết hợp phần cứng random_device và đồng hồ nano-giây,
+// giúp mở nhiều cửa sổ trên cùng 1 máy vào cùng 1 thời điểm vẫn không bao giờ bị trùng ID.
 std::uint32_t DiscoveryService::generatePeerId() {
   std::random_device rd;
   const auto nowTick = static_cast<std::uint64_t>(
@@ -55,11 +79,13 @@ std::uint32_t DiscoveryService::generatePeerId() {
   return dist(rng);
 }
 
+// Khởi động dịch vụ (khóa lifecycleMutex_ để an toàn nếu có 2 luồng cùng gọi start/stop).
 bool DiscoveryService::start() {
   std::lock_guard<std::mutex> lock(lifecycleMutex_);
   return startLocked();
 }
 
+// Quy trình mở socket, phát gói chào sân đầu tiên và bật 2 luồng nền.
 bool DiscoveryService::startLocked() {
   if (running_.load()) {
     return true;
@@ -71,6 +97,7 @@ bool DiscoveryService::startLocked() {
   if (!broadcastAddr_.isValid()) {
     return false;
   }
+  // Mở cổng nghe UDP (0.0.0.0:udpPort) kèm timeout 500ms để luồng nghe không bị treo cứng khi tắt app
   if (!listenSock_.createListener(config_.udpPort)) {
     listenSock_.closeSocket();
     return false;
@@ -79,6 +106,7 @@ bool DiscoveryService::startLocked() {
     listenSock_.closeSocket();
     return false;
   }
+  // Mở socket gửi UDP và xin quyền phát quảng bá (SO_BROADCAST)
   if (!sendSock_.openSocket(AF_INET) || !sendSock_.setBroadcast(true)) {
     sendSock_.closeSocket();
     listenSock_.closeSocket();
@@ -92,6 +120,7 @@ bool DiscoveryService::startLocked() {
     localPeerId_ = generatePeerId();
   }
   running_.store(true);
+  // Phát ngay 1 gói chào sân đầu tiên để các máy trong LAN thấy mình tức thì không cần đợi 3 giây
   sendPresence(localStatus_.load());
   listenThread_ = std::thread(&DiscoveryService::listenLoop, this);
   maintenanceThread_ = std::thread(&DiscoveryService::maintenanceLoop, this);
@@ -103,6 +132,10 @@ void DiscoveryService::stop() {
   stopLocked();
 }
 
+// Quy trình dừng sạch:
+// 1. Hạ cờ running_ = false và phát ngay 1 gói Offline để các máy khác gạch tên mình tức thì.
+// 2. Bấm chuông cv_.notify_all() đánh thức luồng maintenance dậy ngay lập tức (không phải chờ ngủ hết 3s).
+// 3. Chờ (join) cả 2 luồng kết thúc, đóng các socket và xóa Sổ điểm danh.
 void DiscoveryService::stopLocked() {
   const bool wasRunning = running_.exchange(false);
   if (wasRunning) {
@@ -126,22 +159,22 @@ void DiscoveryService::stopLocked() {
   }
 }
 
+bool DiscoveryService::isRunning() const noexcept { return running_.load(); }
 
-bool DiscoveryService::isRunning() const noexcept{
-  return running_.load();
-}
 std::uint32_t DiscoveryService::localPeerId() const noexcept {
   return localPeerId_;
 }
+
 PeerStatus DiscoveryService::localStatus() const noexcept {
   return localStatus_.load();
 }
+
 void DiscoveryService::setCallbacks(DiscoveryCallbacks callbacks) {
   std::lock_guard<std::mutex> lock(callbacksMutex_);
   callbacks_ = std::move(callbacks);
 }
 
-
+// Xử lý khi người dùng gõ /status <online|away>: lưu trạng thái mới và phát loa cập nhật ngay lập tức.
 void DiscoveryService::setStatus(PeerStatus status) {
   if (status != PeerStatus::Online && status != PeerStatus::Away)
     return;
@@ -151,7 +184,8 @@ void DiscoveryService::setStatus(PeerStatus status) {
   }
 }
 
-
+// Lấy danh sách bản sao các peer đang hoạt động (đã sắp xếp cố định theo Tên -> PeerId
+// để lệnh /list luôn đánh số thứ tự ổn định 1, 2, 3...).
 std::vector<PeerInfo> DiscoveryService::getOnlinePeers() const {
   std::vector<PeerInfo> list;
   {
@@ -169,6 +203,8 @@ std::vector<PeerInfo> DiscoveryService::getOnlinePeers() const {
   return list;
 }
 
+// Đóng gói DiscoveryPacket và bắn ra địa chỉ UDP Broadcast.
+// (Có fallback sang 127.255.255.255 nếu máy đang tắt sạch Wi-Fi/dây mạng khiến 255.255.255.255 không có route).
 bool DiscoveryService::sendPresence(PeerStatus status) {
   DiscoveryPacket pkt;
   pkt.name = config_.localName;
@@ -218,7 +254,7 @@ void DiscoveryService::reportError(const std::string &msg) {
   invokeSafe(errCb, msg);
 }
 
-
+// Luồng nền 1: Liên tục hứng các gói UDP gửi tới cổng 45454.
 void DiscoveryService::listenLoop() {
   std::array<std::uint8_t, 2048> buf{};
   while (running_.load()) {
@@ -236,7 +272,7 @@ void DiscoveryService::listenLoop() {
   }
 }
 
-
+// Luồng nền 2: Phát loa định kỳ mỗi 3 giây và quét dọn các peer mất tín hiệu quá 10 giây.
 void DiscoveryService::maintenanceLoop() {
   auto lastAnnounce = std::chrono::steady_clock::now();
   while (running_.load()) {
@@ -257,7 +293,11 @@ void DiscoveryService::maintenanceLoop() {
   }
 }
 
-
+// Kiểm tra nghiêm ngặt gói UDP nhận được:
+// 1. Đúng Header 8 byte ('S','C', Version 1, Type == Discovery).
+// 2. Độ dài byte còn lại khớp đúng payloadLength (không thừa byte rác).
+// 3. Bỏ qua gói có peerId == 0 hoặc peerId trùng với chính mình (vì broadcast tự dội lại máy mình!).
+// 4. Nếu là gói Offline -> xóa ngay; nếu Online/Away -> thêm hoặc cập nhật Sổ điểm danh.
 void DiscoveryService::handleIncomingPacket(const SockAddr &sender,
                                             const std::uint8_t *data,
                                             std::size_t len) {
@@ -288,6 +328,8 @@ void DiscoveryService::handleIncomingPacket(const SockAddr &sender,
   upsertPeer(info);
 }
 
+// Thêm mới hoặc gia hạn đồng hồ `lastSeen` cho 1 peer trong Sổ điểm danh.
+// Chỉ kích hoạt callback khi có người MỚI xuất hiện (onPeerOnline) hoặc ĐỔI trạng thái (onPeerStatusChanged).
 void DiscoveryService::upsertPeer(const PeerInfo &info) {
   bool isNew = false;
   bool statusChanged = false;
@@ -315,7 +357,7 @@ void DiscoveryService::upsertPeer(const PeerInfo &info) {
     invokeSafe(cbCopy.onPeerStatusChanged, info);
 }
 
-
+// Xóa tức thì 1 peer khi nhận được gói tin báo Offline từ họ.
 void DiscoveryService::removePeer(std::uint32_t peerId) {
   PeerInfo removed;
   bool found = false;
@@ -338,6 +380,9 @@ void DiscoveryService::removePeer(std::uint32_t peerId) {
   }
   invokeSafe(cbCopy.onPeerOffline, removed);
 }
+
+// Quét toàn bộ Sổ điểm danh: ai quá `peerTimeoutSec` (10 giây) không gửi gói mới
+// sẽ bị coi là rớt mạng -> xóa khỏi bảng và bắn sự kiện onPeerOffline.
 void DiscoveryService::cleanupExpiredPeers() {
   std::vector<PeerInfo> expired;
   const auto now = std::chrono::steady_clock::now();

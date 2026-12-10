@@ -3,6 +3,17 @@
 #include "platform/NetPlatform.hpp"
 #include <cstdint>
 
+// ============================================================================
+// UdpSocket — Giao tiếp không kết nối theo từng bức điện (UDP - SOCK_DGRAM)
+// ============================================================================
+// Khác biệt cốt lõi với TCP khi giải thích vấn đáp:
+// - UDP giữ nguyên ranh giới từng bức điện (Datagram): 1 lệnh sendTo(40 byte)
+//   bên kia gọi 1 lệnh recvFrom() sẽ nhận trọn vẹn đúng 40 byte đó (hoặc mất hẳn,
+//   chứ không bao giờ bị dính 2 gói làm 1 như TCP).
+// - Dùng riêng cho DiscoveryService: bật cờ SO_BROADCAST để phát loa 1 gói cho
+//   toàn mạng LAN, và bật SO_REUSEADDR / SO_REUSEPORT để mở được nhiều cửa sổ
+//   SockChat trên cùng 1 máy cùng nghe cổng UDP 45454.
+
 namespace {
 
 template <typename Fn>
@@ -25,18 +36,23 @@ bool UdpSocket::openSocket(int family) {
   return openRawSocket(SOCK_DGRAM, IPPROTO_UDP, family);
 }
 
+// Bật SO_REUSEADDR (kèm SO_REUSEPORT trên Linux/macOS) để nhiều tiến trình trên cùng máy
+// có thể cùng bind vào cổng UDP 45454 khi demo nhiều cửa sổ.
 bool UdpSocket::setReuseAddr(bool enable) {
   return runUdpOption(fd_, lastError_, [enable](SocketHandle s) {
     return netSetUdpReuseAddr(s, enable);
   });
 }
 
+// Xin phép hệ điều hành cho gửi gói tin tới địa chỉ Broadcast (ví dụ 255.255.255.255).
+// Nếu quên bật cờ SO_BROADCAST này, lệnh sendTo() sẽ bị từ chối với lỗi EACCES!
 bool UdpSocket::setBroadcast(bool enable) {
   return runUdpOption(fd_, lastError_, [enable](SocketHandle s) {
     return netSetBroadcast(s, enable);
   });
 }
 
+// Mở socket UDP, bật chia sẻ cổng và gắn vào 0.0.0.0:port để lắng nghe mọi gói Discovery.
 bool UdpSocket::createListener(std::uint16_t port) {
   if (!openSocket(AF_INET))
     return false;
@@ -60,6 +76,9 @@ bool UdpSocket::createListener(std::uint16_t port) {
   return true;
 }
 
+// Nhận 1 gói UDP và tự động lấy luôn địa chỉ IP:port của máy người gửi ghi vào `addr`.
+// (Chính nhờ `addr.getIp()` này mà DiscoveryService biết được IP thật của bạn trên LAN
+// mà người gửi không cần tự tra IP của chính họ!).
 NetResult UdpSocket::recvFrom(SockAddr &addr, void *buf,
                               std::size_t bytes) const {
   addr = SockAddr();
@@ -89,6 +108,7 @@ NetResult UdpSocket::recvFrom(SockAddr &addr, void *buf,
   }
 }
 
+// Gửi 1 gói UDP tới địa chỉ đích `addr` (có thể là unicast hoặc broadcast).
 NetResult UdpSocket::sendTo(const SockAddr &addr, const void *buf,
                             std::size_t bytes) const {
   if (!isValid()) {
@@ -114,12 +134,14 @@ NetResult UdpSocket::sendTo(const SockAddr &addr, const void *buf,
     return SOCK_ERROR;
   }
 }
+
+// Gắn socket UDP đang mở vào một địa chỉ cụ thể.
 bool UdpSocket::bindAddr(const SockAddr &addr) {
-  if (!isValid() ) {
+  if (!isValid()) {
     lastError_ = NET_ERR_BADF;
     return false;
   }
-  if (!addr.isValid()){
+  if (!addr.isValid()) {
     lastError_ = NET_ERR_INVAL;
     return false;
   }

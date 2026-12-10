@@ -1,5 +1,24 @@
 #include "protocol/Packet.hpp"
 
+// ============================================================================
+// Packet — Khung phong bì nhị phân 8-byte dùng chung cho toàn bộ UDP & TCP
+// ============================================================================
+// Cấu trúc Header cố định 8 byte trên dây mạng:
+//   +---------+---------+---------+---------+-------------------------------+
+//   | Byte 0  | Byte 1  | Byte 2  | Byte 3  | Byte 4 .. Byte 7 (Big-Endian) |
+//   +---------+---------+---------+---------+-------------------------------+
+//   |   'S'   |   'C'   | Version |  Type   |         PayloadLength         |
+//   | (0x53)  | (0x43)  | (0x01)  | (1 byte)|   (uint32, tối đa 1 MB)       |
+//   +---------+---------+---------+---------+-------------------------------+
+//
+// Tại sao cần trường Magic ('S','C') và giới hạn MAX_PACKET_PAYLOAD_SIZE (1 MB)?
+// - Magic 'S','C' giúp loại bỏ ngay lập tức các gói tin lạ của phần mềm khác gửi nhầm cổng.
+// - Giới hạn 1 MB chặn tấn công/lỗi cấp phát tràn RAM (ví dụ gói rác khai khống
+//   PayloadLength = 4 GB sẽ bị decodeHeader từ chối ngay trước khi resize vector!).
+
+// Đóng gói hoàn chỉnh 1 gói tin (Header 8 byte + Payload) vào vector `outBuf`.
+// Quy trình: gọi hàm ảo encodePayload() của lớp con trước để biết chính xác độ dài ruột,
+// kiểm tra không vượt 1 MB, sau đó ghi Header 8 byte rồi ghép phần ruột vào sau.
 bool Packet::serializeTo(std::vector<std::uint8_t> &outBuf) const {
   outBuf.clear();
   ByteWrite payload;
@@ -18,6 +37,7 @@ bool Packet::serializeTo(std::vector<std::uint8_t> &outBuf) const {
   return true;
 }
 
+// Hàm tiện ích trả trực tiếp mảng byte đã đóng gói (trả vector rỗng nếu vượt quá 1 MB).
 std::vector<std::uint8_t> Packet::serialize() const {
   std::vector<std::uint8_t> out;
   if (!serializeTo(out)) {
@@ -26,6 +46,7 @@ std::vector<std::uint8_t> Packet::serialize() const {
   return out;
 }
 
+// Ghi đúng 8 byte Header theo chuẩn: 'S' (1B) | 'C' (1B) | Version (1B) | Type (1B) | Len (4B BE).
 void Packet::encodeHeader(ByteWrite &out, PacketType type,
                           std::uint32_t payloadLength) {
   out.writeU8(PROTOCOL_MAGIC_0);
@@ -35,6 +56,7 @@ void Packet::encodeHeader(ByteWrite &out, PacketType type,
   out.writeU32(payloadLength);
 }
 
+// Kiểm tra mã byte `raw` có nằm trong danh sách 10 loại gói tin hợp lệ của SockChat hay không.
 bool Packet::isValidPacketType(std::uint8_t raw) noexcept {
   switch (static_cast<PacketType>(raw)) {
   case PacketType::Discovery:
@@ -52,6 +74,9 @@ bool Packet::isValidPacketType(std::uint8_t raw) noexcept {
   return false;
 }
 
+// Giải mã và xác thực 8 byte Header đầu tiên:
+// Kiểm tra đủ 8 byte -> đúng chữ ký 'S','C' -> đúng Version 0x01 -> đúng loại gói hợp lệ
+// -> độ dài Payload không vượt quá 1 MB. Sai bất kỳ bước nào sẽ từ chối gói ngay!
 bool Packet::decodeHeader(ByteRead &in, PacketHeader &outHeader) {
   if (in.remaining() < PACKET_HEADER_SIZE) {
     return false;

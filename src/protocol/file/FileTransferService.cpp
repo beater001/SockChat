@@ -10,12 +10,31 @@
 #include <sstream>
 #include <utility>
 
+// ============================================================================
+// FileTransferService — Truyền nhận File bất đồng bộ qua kết nối TCP riêng
+// ============================================================================
+// 4 điểm thiết kế sáng giá nhất khi thuyết trình & vấn đáp về File Transfer:
+// 1. Không làm đơ khung Chat (No Head-of-Line Blocking):
+//    Mỗi lệnh `/send` mở 1 luồng mới và 1 kết nối TCP riêng biệt sang cổng đối phương,
+//    nên trong lúc đang gửi file nặng hàng trăm MB thì chat chữ vẫn bay tức thì!
+// 2. Cơ chế file tạm `.part` + Kiểm tra toàn vẹn kép (Kích thước + CRC-32):
+//    Bên nhận luôn ghi dữ liệu vào `<tên_file>.part`. Chỉ khi nhận gói `FileEnd`
+//    mà tổng số byte khớp VÀ mã băm `CRC-32` khớp 100%, hệ thống mới đóng stream rồi
+//    đổi tên `.part` thành file thật. Nếu đứt mạng/lỗi/hủy ở bất kỳ bước nào, file `.part`
+//    bị xóa sạch ngay lập tức — không bao giờ để lại file hỏng trong thư mục `downloads/`!
+// 3. Chống ghi đè & Chống tấn công đường dẫn (Path Traversal Protection):
+//    `sanitizeFileName()` cắt bỏ mọi `../`, `\`, `:` để kẻ xấu không thể gửi file ghi đè
+//    ra ngoài thư mục `downloads/`; nếu trùng tên có sẵn thì tự đánh số `anh (1).png`.
+// 4. Quản lý danh sách `activeSocks_`:
+//    Mọi socket đang truyền/nhận file đều được đăng ký vào `activeSocks_` để khi người dùng
+//    bấm thoát app (`beginShutdown`), tất cả truyền tải dở dang đều được đánh thức và hủy êm.
+
 namespace fs = std::filesystem;
 
 namespace {
 
-// Common filesystems limit one path component to 255 bytes. Leave room for a
-// " (NNNN)" duplicate suffix and the ".part" suffix used while downloading.
+// Giới hạn tên file cục bộ <= 200 byte để chừa chỗ cho hậu tố " (1234)" và ".part"
+// (vì hầu hết hệ thống tập tin giới hạn 1 tên file tối đa 255 byte).
 constexpr std::size_t MAX_LOCAL_FILE_NAME_LENGTH = 200;
 
 struct ReservedPart {
@@ -24,6 +43,7 @@ struct ReservedPart {
   std::ofstream out;
 };
 
+// Đóng luồng ghi (bắt buộc trên Windows trước khi xóa/đổi tên file!) rồi xóa file tạm `.part`.
 void removePartFile(std::ofstream &out, const fs::path &partPath) {
   if (out.is_open())
     out.close();
@@ -31,6 +51,7 @@ void removePartFile(std::ofstream &out, const fs::path &partPath) {
   fs::remove(partPath, ec);
 }
 
+// Cắt chuỗi không vượt quá `maxBytes` mà không chẻ đôi ký tự UTF-8 tiếng Việt ở cuối chuỗi.
 std::string clampUtf8Bytes(const std::string &value, std::size_t maxBytes) {
   if (value.size() <= maxBytes)
     return value;
@@ -42,6 +63,7 @@ std::string clampUtf8Bytes(const std::string &value, std::size_t maxBytes) {
   return value.substr(0, cut);
 }
 
+// Cắt ngắn tên file quá dài nhưng vẫn giữ nguyên phần đuôi mở rộng (ví dụ ".pdf", ".png").
 std::string clampLocalFileName(const std::string &name,
                                std::size_t maxBytes) {
   if (name.size() <= maxBytes)
@@ -57,8 +79,7 @@ std::string clampLocalFileName(const std::string &name,
   return stem + ext;
 }
 
-// Strips terminal escape sequences and control characters, then clamps to
-// maxBytes without splitting a UTF-8 codepoint.
+// Lọc bỏ mã điều khiển ANSI và ký tự lạ khỏi tên người gửi / thông báo lỗi nhận từ mạng.
 std::string sanitizeDisplayText(const std::string &raw,
                                 std::size_t maxBytes) {
   std::string out;
@@ -89,6 +110,10 @@ std::string sanitizeSenderLabel(const std::string &raw,
   return fallbackIp.empty() ? "Peer" : fallbackIp;
 }
 
+// Cấp phát tên file đích duy nhất trong thư mục `downloads/` và mở sẵn file `<tên>.part` dưới khóa mutex:
+// - Kiểm tra ổ đĩa còn đủ dung lượng trống cho `expectedBytes` hay không.
+// - Nếu `report.pdf` (hoặc `report.pdf.part`) đã tồn tại -> tự động thử `report (1).pdf`, `report (2).pdf`...
+//   nhờ vậy 2 người cùng gửi 2 file trùng tên vào cùng lúc cũng không đè lên nhau!
 bool reserveDownloadPaths(const fs::path &dir, const std::string &cleanName,
                           std::uint64_t expectedBytes, std::mutex &mtx,
                           ReservedPart &outPart, std::string &outError) {
@@ -130,12 +155,14 @@ bool reserveDownloadPaths(const fs::path &dir, const std::string &cleanName,
   return false;
 }
 
+// Gửi gói báo hủy phiên truyền (nỗ lực tốt nhất - best effort).
 void sendCancel(const TcpSocket &sock, std::uint64_t transferId) {
   FileCancelPacket pkt;
   pkt.transferId = transferId;
   (void)sendPacket(sock, pkt);
 }
 
+// Gửi gói phản hồi kết quả nhận file (Ok hoặc mã lỗi cụ thể) về cho máy gửi.
 void sendAck(const TcpSocket &sock, std::uint64_t transferId,
              FileAckStatus status, const std::string &msg) {
   FileAckPacket pkt;
@@ -175,6 +202,10 @@ FileTransferCallbacks FileTransferService::getCallbacksSnapshot() const {
   return callbacks_;
 }
 
+// Hàm khởi phát gửi file bất đồng bộ (được gọi khi người dùng gõ `/send <đường_dẫn>`):
+// 1. Kiểm tra nhanh địa chỉ người nhận và kiểm tra file có tồn tại, đọc được không (cho phép cả file 0 byte).
+// 2. Cấp mã `transferId` tăng dần và tách riêng 1 luồng `runSendTransfer` chạy ngầm, trả quyền điều khiển
+//    về ngay cho bàn phím để người dùng tiếp tục gõ chat.
 bool FileTransferService::sendFileAsync(const PeerInfo &target,
                                         const std::string &rawPath,
                                         std::string &outError) {
@@ -235,6 +266,9 @@ bool FileTransferService::sendFileAsync(const PeerInfo &target,
   return true;
 }
 
+// Giao thức phía BÊN GỬI trên kết nối TCP riêng:
+// Kết nối TCP -> Gửi FileMeta -> Cắt từng mảnh 32 KB gửi FileChunk + tính CRC32 + báo tiến độ 25/50/75%
+// -> Gửi FileEnd -> Đợi bên nhận kiểm tra ổ đĩa & CRC32 rồi trả lời gói FileAck.
 bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
                                           std::string &outError) {
   if (!running_.load()) {
@@ -259,6 +293,7 @@ bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
   }
   sock.setNoDelay(true);
 
+  // Bước 1: Gửi gói khai báo thông tin file (FileMetaPacket) để TcpAcceptor bên kia nhận diện
   FileMetaPacket meta;
   meta.transferId = job.transferId;
   meta.fileSize = job.fileSize;
@@ -274,6 +309,7 @@ bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
     try { cb.onSendStarted(job.transferId, job.cleanName, job.fileSize); } catch (...) {}
   }
 
+  // Bước 2: Đọc tuần tự từng khối `chunkSize` (32 KB), gửi FileChunk và cộng dồn CRC-32
   Crc32 crc;
   std::uint64_t sent = 0;
   int nextMilestone = 25;
@@ -306,6 +342,7 @@ bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
     crc.update(chunk.data.data(), chunk.data.size());
     sent += chunk.data.size();
 
+    // Báo tiến độ phần trăm ra ConsoleUI khi cán các mốc 25%, 50%, 75%
     if (job.fileSize > 0 && sent < job.fileSize) {
       const int pct = static_cast<int>((sent * 100ULL) / job.fileSize);
       int reachedMilestone = 0;
@@ -332,6 +369,7 @@ bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
     return false;
   }
 
+  // Bước 3: Gửi gói chốt tổng số byte và mã băm CRC-32 (FileEndPacket)
   FileEndPacket endPkt;
   endPkt.transferId = job.transferId;
   endPkt.totalBytes = sent;
@@ -341,6 +379,7 @@ bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
     return false;
   }
 
+  // Bước 4: Chờ bên nhận phản hồi gói FileAck xác nhận đã lưu file thành công hay thất bại
   PacketHeader ackHdr;
   std::vector<std::uint8_t> ackPayload;
   const RecvPacketStatus ackStatus =
@@ -368,6 +407,7 @@ bool FileTransferService::runSendProtocol(TcpSocket &sock, const SendJob &job,
   return true;
 }
 
+// Hàm bao quản lý vòng đời socket gửi và bắn callback kết quả cho 1 luồng gửi file.
 void FileTransferService::runSendTransfer(std::shared_ptr<WorkerSlot> slot,
                                           SendJob job) {
   auto sock = std::make_shared<TcpSocket>();
@@ -393,6 +433,12 @@ void FileTransferService::runSendTransfer(std::shared_ptr<WorkerSlot> slot,
   slot->done.store(true);
 }
 
+// Giao thức phía BÊN NHẬN:
+// 1. Tạo file tạm `<finalPath>.part`.
+// 2. Hứng liên tiếp các gói `FileChunk`: kiểm tra khớp `transferId`, đúng `offset` nối tiếp,
+//    không vượt quá `meta.fileSize`, ghi xuống `.part` và cộng dồn `Crc32`.
+// 3. Khi gặp `FileEnd`: kiểm tra đủ byte + khớp `Crc32` -> đóng file -> đổi tên `.part` sang tên thật.
+// 4. Bất kỳ sai sót nào (timeout, đứt mạng, sai CRC, nhận `FileCancel`) -> xóa ngay file `.part`!
 bool FileTransferService::runReceiveProtocol(const TcpSocket &sock,
                                              const FileMetaPacket &meta,
                                              ReceiveOutcome &out) {
@@ -479,7 +525,7 @@ bool FileTransferService::runReceiveProtocol(const TcpSocket &sock,
         break;
       }
       part.out.flush();
-      part.out.close(); // Must close stream before fs::rename on Windows.
+      part.out.close(); // Bắt buộc đóng file trước khi gọi fs::rename trên Windows!
       if (part.out.fail()) {
         out.ackStatus = FileAckStatus::IoError;
         out.message = "Failed to flush downloaded file";
@@ -518,10 +564,12 @@ bool FileTransferService::runReceiveProtocol(const TcpSocket &sock,
     }
   }
 
+  // Rơi xuống đây nghĩa là quá trình nhận không trọn vẹn -> xóa sạch file `.part` ngay!
   removePartFile(part.out, part.partPath);
   return false;
 }
 
+// Điểm vào xử lý kết nối gửi file chiều ĐẾN (được TcpAcceptor chuyển giao sau khi đọc gói FileMeta).
 void FileTransferService::handleAcceptedFileConnection(
     std::shared_ptr<TcpSocket> sock, const std::string &remoteIp,
     const FileMetaPacket &meta) {
@@ -551,10 +599,11 @@ void FileTransferService::handleAcceptedFileConnection(
   }
 }
 
+// Pha 1 của quy trình tắt: hạ cờ running_ = false và ngắt (shutdownSocket) toàn bộ các socket
+// gửi/nhận file đang mở để đánh thức các luồng thoát ra ngay lập tức.
 void FileTransferService::beginShutdown() {
   running_.store(false);
-  // Keep the mutex while shutting sockets down so closeActiveSocket() cannot
-  // close (and recycle) the descriptor concurrently with shutdown().
+  // Giữ khóa activeSocksMutex_ trong lúc gọi shutdownSocket() để tránh đụng độ với closeActiveSocket().
   std::lock_guard<std::mutex> lock(activeSocksMutex_);
   for (const auto &sock : activeSocks_) {
     if (sock)
@@ -562,6 +611,8 @@ void FileTransferService::beginShutdown() {
   }
 }
 
+// Pha 2 của quy trình tắt: chờ (join) toàn bộ các luồng gửi file chiều gọi đi kết thúc hẳn.
+// (Các luồng nhận file chiều gọi đến thuộc quyền quản lý và join của TcpAcceptor::stop()).
 void FileTransferService::stop() {
   beginShutdown();
   std::vector<std::shared_ptr<WorkerSlot>> toJoin;
@@ -575,6 +626,8 @@ void FileTransferService::stop() {
   }
 }
 
+// Làm sạch tên file nhận từ mạng: cắt bỏ toàn bộ đường dẫn thư mục phía trước ("../../", "C:\...")
+// và thay thế các ký tự cấm của hệ điều hành (| / \ : * ? " < >) bằng dấu gạch dưới '_'.
 std::string FileTransferService::sanitizeFileName(const std::string &raw) {
   std::string norm = raw;
   std::replace(norm.begin(), norm.end(), '\\', '/');
@@ -597,6 +650,7 @@ std::string FileTransferService::sanitizeFileName(const std::string &raw) {
   return out.empty() ? "received_file" : out;
 }
 
+// Định dạng kích thước byte sang chuỗi thân thiện dễ đọc ("512 B", "32.0 KB", "2.4 MB").
 std::string FileTransferService::formatByteSize(std::uint64_t bytes) {
   std::ostringstream oss;
   if (bytes >= 1024ULL * 1024ULL) {
@@ -633,6 +687,7 @@ void FileTransferService::closeActiveSocket(
   }
 }
 
+// Thu gom và join các luồng gửi file cũ đã hoàn thành để tránh rò rỉ bộ nhớ khi gửi nhiều file.
 void FileTransferService::reapFinishedWorkers() {
   std::vector<std::shared_ptr<WorkerSlot>> finished;
   {

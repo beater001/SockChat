@@ -1,10 +1,22 @@
 #include "net/TcpSocket.hpp"
 #include <cstdint>
 
+// ============================================================================
+// TcpSocket — Giao tiếp hướng kết nối tin cậy (TCP - SOCK_STREAM)
+// ============================================================================
+// Hai câu hỏi giảng viên cực hay hỏi ở file này:
+// 1. "Làm sao giới hạn timeout 5 giây cho hàm connect() khi hàm connect() mặc định
+//     của hệ điều hành có thể treo tới 21-75 giây?" -> Xem connectTo(addr, timeoutMs).
+// 2. "Tại sao không gọi thẳng send()/recv() 1 lần mà phải viết vòng lặp sendAll/recvAll?"
+//     -> Vì TCP là dòng byte (byte-stream): 1 lệnh send(1000 byte) có thể chỉ mới đẩy
+//        được 400 byte vào bộ đệm card mạng, và 1 lệnh recv(1000 byte) có thể mới nhận
+//        được 300 byte đầu. Vòng lặp while đảm bảo gửi/nhận ĐỦ 100% số byte yêu cầu!
+
 bool TcpSocket::openSocket(int family) {
   return openRawSocket(SOCK_STREAM, IPPROTO_TCP, family);
 }
 
+// Kết nối TCP chặn mặc định của hệ điều hành (không giới hạn thời gian chờ riêng).
 bool TcpSocket::connectTo(const SockAddr &addr) {
   if (!addr.isValid()) {
     lastError_ = NET_ERR_INVAL;
@@ -25,6 +37,12 @@ bool TcpSocket::connectTo(const SockAddr &addr) {
   return true;
 }
 
+// Kỹ thuật kết nối TCP có giới hạn thời gian chờ (timeoutMs):
+// Bước 1: Chuyển tạm socket sang chế độ Non-blocking.
+// Bước 2: Gọi ::connect() -> hàm trả về ngay lập tức với mã EINPROGRESS / WSAEWOULDBLOCK.
+// Bước 3: Dùng select()/poll() (netWaitConnect) chờ socket sẵn sàng ghi trong timeoutMs.
+// Bước 4: Đọc SO_ERROR bằng getsockopt để kiểm tra kết nối thật sự thành công hay bị từ chối.
+// Bước 5: Trả socket về lại chế độ Blocking bình thường để gửi/nhận dữ liệu dễ dàng.
 bool TcpSocket::connectTo(const SockAddr &addr, int timeoutMs) {
   if (!addr.isValid() || timeoutMs < 0) {
     lastError_ = NET_ERR_INVAL;
@@ -76,6 +94,7 @@ bool TcpSocket::connectTo(const SockAddr &addr, int timeoutMs) {
   return true;
 }
 
+// Bật TCP_NODELAY (tắt thuật toán Nagle) để các gói tin nhỏ gửi đi ngay lập tức không bị gom trễ.
 bool TcpSocket::setNoDelay(bool enable) {
   if (!isValid()) {
     lastError_ = NET_ERR_BADF;
@@ -89,6 +108,7 @@ bool TcpSocket::setNoDelay(bool enable) {
   return true;
 }
 
+// Mở cổng lắng nghe TCP ở vai trò Server: socket() -> SO_REUSEADDR -> bind(0.0.0.0:port) -> listen().
 bool TcpSocket::createListener(std::uint16_t port, int backlog) {
   if (backlog < 0) {
     lastError_ = NET_ERR_INVAL;
@@ -118,6 +138,8 @@ bool TcpSocket::createListener(std::uint16_t port, int backlog) {
   return true;
 }
 
+// Chấp nhận 1 khách kết nối vào cổng Listener, trả về 1 TcpSocket MỚI dành riêng cho khách đó
+// và ghi địa chỉ IP:port của khách vào tham số `addr`. (Tự thử lại nếu bị ngắt bởi tín hiệu EINTR).
 TcpSocket TcpSocket::acceptClient(SockAddr &addr) {
   addr = SockAddr();
   if (!isValid()) {
@@ -145,6 +167,7 @@ TcpSocket TcpSocket::acceptClient(SockAddr &addr) {
   }
 }
 
+// Đảm bảo đẩy hết ĐỦ `bytes` byte ra mạng (xử lý hiện tượng partial send của TCP).
 bool TcpSocket::sendAll(const void *buf, std::size_t bytes) const {
   if (!isValid()) {
     lastError_ = NET_ERR_BADF;
@@ -182,6 +205,9 @@ bool TcpSocket::sendAll(const void *buf, std::size_t bytes) const {
   return true;
 }
 
+// Đảm bảo đọc về ĐỦ `bytes` byte từ dòng TCP (xử lý hiện tượng mảnh gói / fragmentation).
+// Lưu ý: nếu đối phương đóng kết nối lịch sự (recv trả về 0 - EOF), hàm đặt lastError_ = 0
+// và trả về false để tầng trên phân biệt được "đóng sạch" với "đứt mạng đột ngột".
 bool TcpSocket::recvAll(void *buf, std::size_t bytes) const {
   if (!isValid()) {
     lastError_ = NET_ERR_BADF;

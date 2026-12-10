@@ -1,14 +1,26 @@
 #include "protocol/file/FilePacket.hpp"
 #include <utility>
 
+// ============================================================================
+// FilePacket — Bộ 5 gói tin điều khiển quy trình truyền File qua TCP
+// ============================================================================
+// Luồng hội thoại chuẩn của 1 phiên gửi file:
+//   Bên Gửi                                      Bên Nhận
+//     |--- 1. FileMeta (0x20: tên, kích thước) --->| (Tạo file tạm <tên>.part)
+//     |--- 2. FileChunk (0x21: mảnh 0..32KB) ----->| (Ghi vào .part + cộng CRC32)
+//     |--- 2. FileChunk (0x21: mảnh 32..64KB) ---->| (Ghi vào .part + cộng CRC32)
+//     |--- 3. FileEnd (0x23: tổng byte + CRC32) -->| (Đối chiếu khớp -> đổi .part thành tên thật)
+//     |<-- 4. FileAck (0x22: Ok hoặc mã lỗi) ------| (Chốt kết quả cuối cùng)
+//   (Nếu bên gửi gặp lỗi đọc đĩa hoặc tắt app giữa chừng -> gửi FileCancel 0x24 để bên nhận xóa .part)
+
 namespace {
 
-// Clamps a string to maxLen without relying on std::min (avoids Windows min()
-// macro collisions).
+// Cắt chuỗi không vượt quá maxLen (tránh dùng std::min để không đụng macro min của Windows).
 std::string clampString(const std::string &s, std::size_t maxLen) {
   return (s.size() > maxLen) ? s.substr(0, maxLen) : s;
 }
 
+// Kiểm tra mã kết quả trả về trong FileAck có thuộc 5 trạng thái hợp lệ hay không.
 bool isValidFileAckStatus(std::uint8_t raw) noexcept {
   switch (static_cast<FileAckStatus>(raw)) {
   case FileAckStatus::Ok:
@@ -23,6 +35,8 @@ bool isValidFileAckStatus(std::uint8_t raw) noexcept {
 
 } // namespace
 
+// --- 1. FileMetaPacket (0x20): Khai báo thông tin file trước khi truyền ---
+// Payload: TransferId(8B) | FileSize(8B) | SenderPeerId(4B) | SenderName(<=32B) | FileName(<=512B)
 void FileMetaPacket::encodePayload(ByteWrite &out) const {
   out.writeU64(transferId);
   out.writeU64(fileSize);
@@ -45,6 +59,7 @@ bool FileMetaPacket::decodePayload(ByteRead &in) {
     return false;
   }
 
+  // Bắt buộc transferId khác 0 và tên file không được rỗng (fileSize == 0 vẫn hợp lệ cho file rỗng!)
   if (decodedTransferId == 0 || decodedFileName.empty() ||
       in.remaining() != 0) {
     return false;
@@ -58,6 +73,8 @@ bool FileMetaPacket::decodePayload(ByteRead &in) {
   return true;
 }
 
+// --- 2. FileChunkPacket (0x21): Chở một mảnh dữ liệu nhị phân của file ---
+// Payload: TransferId(8B) | Offset(8B - vị trí byte bắt đầu) | DataLen(4B) | RawBytes(DataLen)
 void FileChunkPacket::encodePayload(ByteWrite &out) const {
   const std::size_t safeLen =
       (data.size() > MAX_FILE_CHUNK_SIZE) ? MAX_FILE_CHUNK_SIZE : data.size();
@@ -79,7 +96,7 @@ bool FileChunkPacket::decodePayload(ByteRead &in) {
     return false;
   }
 
-  // Reject oversized lengths before resizing to prevent OOM on malformed input.
+  // Kiểm tra giới hạn mảnh <= 64 KB và số byte còn lại khớp khít dataLen TRƯỚC khi cấp phát RAM.
   if (dataLen > MAX_FILE_CHUNK_SIZE || in.remaining() != dataLen) {
     return false;
   }
@@ -99,6 +116,8 @@ bool FileChunkPacket::decodePayload(ByteRead &in) {
   return true;
 }
 
+// --- 3. FileEndPacket (0x23): Chốt tổng số byte đã gửi và mã kiểm tra CRC-32 ---
+// Payload: TransferId(8B) | TotalBytes(8B) | Crc32(4B)
 void FileEndPacket::encodePayload(ByteWrite &out) const {
   out.writeU64(transferId);
   out.writeU64(totalBytes);
@@ -121,6 +140,8 @@ bool FileEndPacket::decodePayload(ByteRead &in) {
   return true;
 }
 
+// --- 4. FileCancelPacket (0x24): Báo hủy phiên truyền giữa chừng ---
+// Payload: TransferId(8B)
 void FileCancelPacket::encodePayload(ByteWrite &out) const {
   out.writeU64(transferId);
 }
@@ -134,6 +155,8 @@ bool FileCancelPacket::decodePayload(ByteRead &in) {
   return true;
 }
 
+// --- 5. FileAckPacket (0x22): Bên nhận báo kết quả lưu file về cho bên gửi ---
+// Payload: TransferId(8B) | Status(1B) | Message(<=256B mô tả lỗi nếu có)
 void FileAckPacket::encodePayload(ByteWrite &out) const {
   out.writeU64(transferId);
   out.writeU8(static_cast<std::uint8_t>(status));
