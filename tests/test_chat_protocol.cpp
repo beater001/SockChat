@@ -24,7 +24,7 @@ void testHelloAndAckPackets() {
     ByteWrite out;
     hello.encodePayload(out);
 
-    ByteRead in(out.data());
+    ByteRead in(out.buffer());
     ChatHelloPacket decodedHello;
     expectTrue(decodedHello.decodePayload(in), "ChatHelloPacket valid decode");
     expectTrue(decodedHello.peerId == 101, "ChatHelloPacket peerId");
@@ -40,7 +40,7 @@ void testHelloAndAckPackets() {
     ByteWrite ackOut;
     ack.encodePayload(ackOut);
 
-    ByteRead ackIn(ackOut.data());
+    ByteRead ackIn(ackOut.buffer());
     ChatHelloAckPacket decodedAck;
     expectTrue(decodedAck.decodePayload(ackIn), "ChatHelloAckPacket valid decode");
     expectTrue(decodedAck.peerId == 202 && decodedAck.tcpPort == 9002 &&
@@ -54,7 +54,7 @@ void testHelloAndAckPackets() {
     zeroId.name = "Invalid";
     ByteWrite zeroOut;
     zeroId.encodePayload(zeroOut);
-    ByteRead zeroIn(zeroOut.data());
+    ByteRead zeroIn(zeroOut.buffer());
     ChatHelloPacket decodedZero;
     expectTrue(!decodedZero.decodePayload(zeroIn),
                "ChatHelloPacket must reject peerId == 0");
@@ -66,7 +66,7 @@ void testHelloAndAckPackets() {
     longName.name = std::string(DISCOVERY_NAME_SIZE + 25, 'A');
     ByteWrite longOut;
     longName.encodePayload(longOut);
-    ByteRead longIn(longOut.data());
+    ByteRead longIn(longOut.buffer());
     ChatHelloPacket decodedLong;
     expectTrue(decodedLong.decodePayload(longIn),
                "ChatHelloPacket truncated name decode");
@@ -74,7 +74,7 @@ void testHelloAndAckPackets() {
                "ChatHelloPacket clamps name to DISCOVERY_NAME_SIZE");
 
     // Từ chối trailing bytes
-    std::vector<std::uint8_t> trailingBuf = out.data();
+    std::vector<std::uint8_t> trailingBuf = out.buffer();
     trailingBuf.push_back(0xAB);
     ByteRead trailingIn(trailingBuf);
     ChatHelloPacket decodedTrailing;
@@ -90,7 +90,7 @@ void testChatMessagePacket() {
     ByteWrite out;
     msg.encodePayload(out);
 
-    ByteRead in(out.data());
+    ByteRead in(out.buffer());
     ChatMessagePacket decoded;
     expectTrue(decoded.decodePayload(in), "ChatMessagePacket UTF-8 decode");
     expectTrue(decoded.text == msg.text, "ChatMessagePacket UTF-8 text match");
@@ -100,14 +100,14 @@ void testChatMessagePacket() {
     emptyMsg.text = "";
     ByteWrite emptyOut;
     emptyMsg.encodePayload(emptyOut);
-    ByteRead emptyIn(emptyOut.data());
+    ByteRead emptyIn(emptyOut.buffer());
     ChatMessagePacket decodedEmpty;
     expectTrue(decodedEmpty.decodePayload(emptyIn),
                "ChatMessagePacket empty decode");
     expectTrue(decodedEmpty.text.empty(), "ChatMessagePacket empty text");
 
     // Kiểm tra gói tin bị cắt cụt (malformed)
-    std::vector<std::uint8_t> truncated = out.data();
+    std::vector<std::uint8_t> truncated = out.buffer();
     if (!truncated.empty()) {
         truncated.pop_back();
     }
@@ -117,7 +117,7 @@ void testChatMessagePacket() {
                "ChatMessagePacket must reject truncated payload");
 
     // Kiểm tra trailing bytes
-    std::vector<std::uint8_t> trailing = out.data();
+    std::vector<std::uint8_t> trailing = out.buffer();
     trailing.push_back(0x00);
     ByteRead trailingIn(trailing);
     expectTrue(!decodedTrunc.decodePayload(trailingIn),
@@ -128,9 +128,9 @@ void testChatByePacket() {
     ChatByePacket bye;
     ByteWrite out;
     bye.encodePayload(out);
-    expectTrue(out.data().empty(), "ChatByePacket payload must be 0 bytes");
+    expectTrue(out.buffer().empty(), "ChatByePacket payload must be 0 bytes");
 
-    ByteRead in(out.data());
+    ByteRead in(out.buffer());
     ChatByePacket decoded;
     expectTrue(decoded.decodePayload(in), "ChatByePacket empty decode");
 

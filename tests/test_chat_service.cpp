@@ -33,40 +33,49 @@ bool waitUntil(const std::function<bool()> &pred, int timeoutMs = 2000) {
     return pred();
 }
 
+struct BoundTcpListener {
+    TcpSocket sock;
+    std::uint16_t port = 0;
+
+    explicit BoundTcpListener(const std::string &name) {
+        expectTrue(sock.createListener(0, 8),
+                   "Failed to bind listener port for " + name);
+        SockAddr bound;
+        SockLen len = bound.getStorageSize();
+        expectTrue(::getsockname(sock.nativeSocket(), bound.getPointerAddr(),
+                                 &len) != SOCK_ERROR,
+                   "Failed to read bound port for " + name);
+        port = bound.getPort();
+        expectTrue(port != 0, "Bound port must be non-zero for " + name);
+    }
+};
+
 struct TestNode {
+    BoundTcpListener boundListener;
     PeerInfo info;
     ChatService chat;
     TcpAcceptor acceptor;
 
     std::mutex eventsMutex;
     std::vector<std::string> receivedMessages;
+    std::atomic<std::size_t> lastUnreadCount{0};
     std::atomic<int> partnerEvents{0};
     std::atomic<bool> lastEventWasCurrent{false};
 
-    TestNode(std::uint32_t id, const std::string &name, std::uint16_t startPort)
-        : chat(ChatConfig{id, startPort, name, 2000, 50}) {
-        TcpSocket listener;
-        std::uint16_t boundPort = 0;
-        for (std::uint16_t port = startPort; port < startPort + 200; ++port) {
-            try {
-                listener.bindAndListen(SockAddr("127.0.0.1", port, AF_INET));
-                boundPort = port;
-                break;
-            } catch (...) {
-                listener.closeSocket();
-            }
-        }
-        expectTrue(boundPort != 0, "Failed to bind loopback port for " + name);
-
+    TestNode(std::uint32_t id, const std::string &name, std::uint16_t /*startPort*/)
+        : boundListener(name),
+          chat(ChatConfig{id, name, boundListener.port, 2000, 50}) {
         info.peerId = id;
         info.name = name;
         info.ip = "127.0.0.1";
-        info.tcpPort = boundPort;
+        info.tcpPort = boundListener.port;
         info.status = PeerStatus::Online;
 
         ChatCallbacks chatCb;
         chatCb.onMessage = [this](std::uint32_t, const std::string &senderName,
-                                  const std::string &text, bool) {
+                                  const std::string &text, bool,
+                                  std::size_t unreadCount) {
+            lastUnreadCount.store(unreadCount);
             std::lock_guard<std::mutex> lock(eventsMutex);
             receivedMessages.push_back("[" + senderName + "] " + text);
         };
@@ -84,11 +93,13 @@ struct TestNode {
                 chat.handleAcceptedChatConnection(std::move(sock), remoteIp,
                                                   hello);
             };
-        expectTrue(acceptor.start(std::move(listener), std::move(dispatchCb)),
+        expectTrue(acceptor.start(std::move(boundListener.sock),
+                                  std::move(dispatchCb)),
                    "Acceptor start failed for " + name);
     }
 
     ~TestNode() {
+        chat.beginShutdown();
         acceptor.stop();
         chat.stop();
     }
@@ -100,6 +111,9 @@ void testHandshakeAndBidirectionalMessaging() {
 
     ChatOpenResult openRes = quan.chat.openChat(minh.info);
     expectTrue(openRes.ok, "Quan openChat(Minh) should succeed");
+    expectTrue(!openRes.reusedConnection && openRes.peerId == minh.info.peerId &&
+                   openRes.peerName == "Minh",
+               "Quan openChat(Minh) populates result fields");
 
     std::string err;
     expectTrue(quan.chat.sendMessage("Chao Minh!", err),
@@ -113,6 +127,9 @@ void testHandshakeAndBidirectionalMessaging() {
 
     ChatOpenResult minhOpen = minh.chat.openChat(quan.info);
     expectTrue(minhOpen.ok, "Minh openChat(Quan) should succeed");
+    expectTrue(minhOpen.reusedConnection && minhOpen.peerId == quan.info.peerId &&
+                   minhOpen.peerName == "Quan",
+               "Minh openChat(Quan) reuses incoming socket and populates fields");
     expectTrue(minhOpen.unreadMessages.size() == 1 &&
                    minhOpen.unreadMessages[0] == "[Quan] Chao Minh!",
                "Minh should replay 1 unread message from Quan");
@@ -146,6 +163,8 @@ void testThreePeerUnreadReplay() {
                    return minh.receivedMessages.size() == 2;
                }),
                "Minh should receive 2 background messages from Quan");
+    expectTrue(minh.lastUnreadCount.load() == 2,
+               "Minh onMessage callback reports unreadCount == 2");
 
     PeerInfo activePartner;
     expectTrue(minh.chat.getCurrentPartner(activePartner) &&
@@ -183,7 +202,7 @@ void testLeaveResetsBothSides() {
                "Quan currentPartner reset after /leave");
     expectTrue(waitUntil([&]() { return !minh.chat.getCurrentPartner(tmp); }),
                "Minh currentPartner reset after receiving ChatBye");
-    expectTrue(minh.partnerEvents.load() >= 1 &&
+    expectTrue(waitUntil([&]() { return minh.partnerEvents.load() >= 1; }) &&
                    minh.lastEventWasCurrent.load(),
                "Minh notified with isCurrent == true");
 }
@@ -200,7 +219,7 @@ void testAbruptCloseAndPeerOffline() {
         PeerInfo tmp;
         expectTrue(waitUntil([&]() { return !minh.chat.getCurrentPartner(tmp); }),
                    "Minh cleans up currentPartner on abrupt disconnect");
-        expectTrue(minh.partnerEvents.load() >= 1 &&
+        expectTrue(waitUntil([&]() { return minh.partnerEvents.load() >= 1; }) &&
                        minh.lastEventWasCurrent.load(),
                    "Minh emits onPartnerEvent on abrupt disconnect");
     }
