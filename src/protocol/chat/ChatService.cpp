@@ -19,6 +19,11 @@ void ChatService::setCallbacks(ChatCallbacks callbacks) {
 
 ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
     ChatOpenResult res;
+    if (!running_.load()) {
+        res.ok = false;
+        res.errorMessage = "ChatService is shutting down.";
+        return res;
+    }
     if (peer.peerId == 0 || peer.ip.empty() || peer.tcpPort == 0) {
         res.ok = false;
         res.errorMessage = "Invalid peer info (missing peerId, ip, or tcpPort).";
@@ -26,12 +31,14 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
     }
 
     bool hasValidSocket = false;
+    bool reusedConnection = false;
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
         auto it = sessions_.find(peer.peerId);
         if (it != sessions_.end() && it->second->activeSock &&
             it->second->activeSock->isValid()) {
             hasValidSocket = true;
+            reusedConnection = true;
             it->second->ip = peer.ip;
             it->second->tcpPort = peer.tcpPort;
             if (!peer.name.empty()) {
@@ -42,14 +49,15 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
 
     if (!hasValidSocket) {
         auto sock = std::make_shared<TcpSocket>();
-        try {
-            sock->connectTo(SockAddr(peer.ip, peer.tcpPort, AF_INET),
-                            config_.handshakeTimeoutMs);
-        } catch (const std::exception &ex) {
+        const SockAddr targetAddr(peer.ip, peer.tcpPort, AF_INET);
+        if (!targetAddr.isValid() ||
+            !sock->connectTo(targetAddr, config_.handshakeTimeoutMs)) {
+            sock->closeSocket();
             res.ok = false;
-            res.errorMessage = ex.what();
+            res.errorMessage = "Failed to connect to peer.";
             return res;
         }
+        sock->setNoDelay(true);
 
         ChatHelloPacket hello;
         hello.peerId = config_.localPeerId;
@@ -97,7 +105,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
             std::lock_guard<std::mutex> lock(sessionsMutex_);
             auto &sessionPtr = sessions_[peer.peerId];
             if (!sessionPtr) {
-                sessionPtr = std::make_unique<ChatSession>();
+                sessionPtr = std::make_shared<ChatSession>();
                 sessionPtr->peerId = peer.peerId;
             }
             sessionPtr->name = resolvedName;
@@ -108,6 +116,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
                 // Kết nối đến từ peer đã thiết lập trước trong lúc đang bắt tay.
                 sock->shutdownSocket();
                 sock->closeSocket();
+                reusedConnection = true;
             } else {
                 sessionPtr->activeSock = sock;
                 shouldSpawnWorker = true;
@@ -117,7 +126,7 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
         if (shouldSpawnWorker) {
             reapFinishedWorkers();
             std::uint32_t targetId = peer.peerId;
-            auto slot = std::make_unique<WorkerSlot>();
+            auto slot = std::make_shared<WorkerSlot>();
             WorkerSlot *rawSlot = slot.get();
             rawSlot->thread = std::thread([this, rawSlot, sock, targetId, resolvedName]() {
                 runConnectionLoop(sock, targetId, resolvedName);
@@ -140,6 +149,10 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
         }
 
         currentPartnerId_ = peer.peerId;
+        res.reusedConnection = reusedConnection;
+        res.peerId = peer.peerId;
+        res.peerName = it->second->name;
+
         auto &history = it->second->history;
         std::size_t count = std::min(it->second->unreadCount, history.size());
         auto startIt = history.end() - static_cast<std::ptrdiff_t>(count);
@@ -155,31 +168,28 @@ ChatOpenResult ChatService::openChat(const PeerInfo &peer) {
 void ChatService::handleAcceptedChatConnection(std::shared_ptr<TcpSocket> sock,
                                                const std::string &remoteIp,
                                                const ChatHelloPacket &hello) {
-    if (!sock || !sock->isValid() || hello.peerId == 0) {
+    if (!sock || !sock->isValid() || hello.peerId == 0 || !running_.load()) {
+        if (sock) {
+            sock->shutdownSocket();
+            sock->closeSocket();
+        }
         return;
     }
 
-    ChatHelloAckPacket ack;
-    ack.peerId = config_.localPeerId;
-    ack.tcpPort = config_.localTcpPort;
-    ack.name = config_.localName;
-    if (!sendPacket(*sock, ack)) {
-        sock->shutdownSocket();
-        sock->closeSocket();
-        return;
-    }
+    sock->setNoDelay(true);
 
     std::string sanitizedName = sanitizeChatText(hello.name);
     if (sanitizedName.empty()) {
         sanitizedName = "Peer#" + std::to_string(hello.peerId);
     }
 
+    std::shared_ptr<ChatSession> session;
     std::shared_ptr<TcpSocket> oldSock;
     {
         std::lock_guard<std::mutex> lock(sessionsMutex_);
         auto &sessionPtr = sessions_[hello.peerId];
         if (!sessionPtr) {
-            sessionPtr = std::make_unique<ChatSession>();
+            sessionPtr = std::make_shared<ChatSession>();
             sessionPtr->peerId = hello.peerId;
         }
         sessionPtr->name = sanitizedName;
@@ -187,6 +197,7 @@ void ChatService::handleAcceptedChatConnection(std::shared_ptr<TcpSocket> sock,
         sessionPtr->tcpPort = hello.tcpPort;
         oldSock = std::move(sessionPtr->activeSock);
         sessionPtr->activeSock = sock;
+        session = sessionPtr;
     }
 
     if (oldSock && oldSock != sock) {
@@ -194,12 +205,33 @@ void ChatService::handleAcceptedChatConnection(std::shared_ptr<TcpSocket> sock,
         oldSock->closeSocket();
     }
 
+    ChatHelloAckPacket ack;
+    ack.peerId = config_.localPeerId;
+    ack.tcpPort = config_.localTcpPort;
+    ack.name = config_.localName;
+    bool ackSent = false;
+    {
+        std::lock_guard<std::mutex> sendLock(session->sendMutex);
+        ackSent = sendPacket(*sock, ack);
+    }
+    if (!ackSent) {
+        {
+            std::lock_guard<std::mutex> lock(sessionsMutex_);
+            if (session->activeSock == sock) {
+                session->activeSock.reset();
+            }
+        }
+        sock->shutdownSocket();
+        sock->closeSocket();
+        return;
+    }
+
     runConnectionLoop(sock, hello.peerId, sanitizedName);
 }
 
 bool ChatService::sendMessage(const std::string &text, std::string &outError) {
     std::uint32_t partnerId = 0;
-    ChatSession *session = nullptr;
+    std::shared_ptr<ChatSession> session;
     std::shared_ptr<TcpSocket> sock;
 
     {
@@ -216,7 +248,7 @@ bool ChatService::sendMessage(const std::string &text, std::string &outError) {
             return false;
         }
         partnerId = currentPartnerId_;
-        session = it->second.get();
+        session = it->second;
         sock = session->activeSock;
     }
 
@@ -261,7 +293,7 @@ bool ChatService::sendMessage(const std::string &text, std::string &outError) {
 
 bool ChatService::leaveCurrentChat(std::string &outPartnerName) {
     outPartnerName.clear();
-    ChatSession *session = nullptr;
+    std::shared_ptr<ChatSession> session;
     std::shared_ptr<TcpSocket> sock;
 
     {
@@ -274,7 +306,7 @@ bool ChatService::leaveCurrentChat(std::string &outPartnerName) {
 
         auto it = sessions_.find(partnerId);
         if (it != sessions_.end()) {
-            session = it->second.get();
+            session = it->second;
             outPartnerName = session->name;
             sock = std::move(session->activeSock);
         }
@@ -369,7 +401,7 @@ void ChatService::beginShutdown() {
     running_.store(false);
 
     struct ActiveConnection {
-        ChatSession *session = nullptr;
+        std::shared_ptr<ChatSession> session;
         std::shared_ptr<TcpSocket> sock;
     };
     std::vector<ActiveConnection> activeConnections;
@@ -380,7 +412,7 @@ void ChatService::beginShutdown() {
         for (auto &kv : sessions_) {
             if (kv.second && kv.second->activeSock) {
                 activeConnections.push_back(
-                    {kv.second.get(), std::move(kv.second->activeSock)});
+                    {kv.second, std::move(kv.second->activeSock)});
             }
         }
     }
@@ -476,6 +508,7 @@ void ChatService::runConnectionLoop(std::shared_ptr<TcpSocket> sock,
 
             std::string cleanText = sanitizeChatText(msg.text);
             bool isCurrent = false;
+            std::size_t currentUnread = 0;
 
             {
                 std::lock_guard<std::mutex> lock(sessionsMutex_);
@@ -494,22 +527,24 @@ void ChatService::runConnectionLoop(std::shared_ptr<TcpSocket> sock,
 
                     if (currentPartnerId_ == peerId) {
                         isCurrent = true;
+                        currentUnread = 0;
                     } else {
                         ++it->second->unreadCount;
+                        currentUnread = it->second->unreadCount;
                         isCurrent = false;
                     }
                 }
             }
 
             std::function<void(std::uint32_t, const std::string &,
-                               const std::string &, bool)>
+                               const std::string &, bool, std::size_t)>
                 onMsg;
             {
                 std::lock_guard<std::mutex> lock(callbacksMutex_);
                 onMsg = callbacks_.onMessage;
             }
             if (onMsg) {
-                onMsg(peerId, partnerName, cleanText, isCurrent);
+                onMsg(peerId, partnerName, cleanText, isCurrent, currentUnread);
             }
         } else if (header.type == PacketType::ChatBye) {
             leftCleanly = true;
