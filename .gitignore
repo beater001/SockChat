@@ -9,3 +9,6 @@ CMakeUserPresets.json
 *.o
 *.obj
 *.exe
+downloads/
+*.part
+compile_commands.json

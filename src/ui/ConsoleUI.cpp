@@ -55,34 +55,6 @@ std::string wideToUtf8(const wchar_t *wstr, int wlen) {
   return out;
 }
 #else
-// Class RAII nhỏ gọn trên Linux/macOS:
-// - Khi bắt đầu readLine(): tắt chế độ chờ Enter (ICANON) và tắt tự in phím (ECHO)
-//   để ta tự quản lý từng phím người dùng gõ vào inputBuffer_.
-// - Khi kết thúc readLine() (dù return ở bất cứ đâu): destructor tự khôi phục
-//   cấu hình terminal cũ để terminal không bị lỗi hiển thị sau khi thoát app.
-struct RawTermiosGuard {
-  termios oldAttr{};
-  bool active = false;
-
-  RawTermiosGuard() {
-    if (::tcgetattr(STDIN_FILENO, &oldAttr) == 0) {
-      termios raw = oldAttr;
-      raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
-      raw.c_cc[VMIN] = 1;
-      raw.c_cc[VTIME] = 0;
-      if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
-        active = true;
-      }
-    }
-  }
-
-  ~RawTermiosGuard() {
-    if (active) {
-      ::tcsetattr(STDIN_FILENO, TCSANOW, &oldAttr);
-    }
-  }
-};
-
 // Xác định tổng số byte của 1 ký tự UTF-8 dựa vào byte đầu tiên (trên Linux).
 int utf8SeqLength(unsigned char lead) {
   if ((lead & 0x80) == 0x00)
@@ -129,34 +101,79 @@ void swallowEscapeSequence() {
 
 } // namespace
 
-ConsoleUI::ConsoleUI() {
+struct ConsoleUI::PlatformState {
 #ifdef _WIN32
-  // Kiểm tra stdin và stdout có phải cửa sổ terminal thật (TTY) hay không.
-  // Nếu chạy test tự động (pipe dữ liệu vào stdin), interactive_ sẽ là false.
+  UINT savedOutCp = 0;
+  UINT savedInCp = 0;
+  bool cpSaved = false;
+  HANDLE hOut = INVALID_HANDLE_VALUE;
+  DWORD savedOutMode = 0;
+  bool modeSaved = false;
+
+  ~PlatformState() {
+    if (modeSaved && hOut != INVALID_HANDLE_VALUE && hOut != nullptr) {
+      ::SetConsoleMode(hOut, savedOutMode);
+    }
+    if (cpSaved) {
+      ::SetConsoleOutputCP(savedOutCp);
+      ::SetConsoleCP(savedInCp);
+    }
+  }
+#else
+  termios oldAttr{};
+  bool rawActive = false;
+
+  ~PlatformState() {
+    if (rawActive) {
+      ::tcsetattr(STDIN_FILENO, TCSANOW, &oldAttr);
+    }
+  }
+#endif
+};
+
+ConsoleUI::ConsoleUI() : platformState_(std::make_unique<PlatformState>()) {
+#ifdef _WIN32
   interactive_ =
       (_isatty(_fileno(stdin)) != 0) && (_isatty(_fileno(stdout)) != 0);
 
   if (interactive_) {
-    // Chuyển bảng mã console Windows sang UTF-8 để hiển thị đúng tiếng Việt
+    HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode = 0;
+    if (hOut == INVALID_HANDLE_VALUE || hOut == nullptr ||
+        !::GetConsoleMode(hOut, &mode)) {
+      interactive_ = false;
+      return;
+    }
+
+    platformState_->savedOutCp = ::GetConsoleOutputCP();
+    platformState_->savedInCp = ::GetConsoleCP();
+    platformState_->cpSaved = true;
     ::SetConsoleOutputCP(CP_UTF8);
     ::SetConsoleCP(CP_UTF8);
 
-    // Bật cờ ENABLE_VIRTUAL_TERMINAL_PROCESSING để Windows hiểu mã ANSI "\r\033[K"
-    HANDLE hOut = ::GetStdHandle(STD_OUTPUT_HANDLE);
-    if (hOut != INVALID_HANDLE_VALUE && hOut != nullptr) {
-      DWORD mode = 0;
-      if (::GetConsoleMode(hOut, &mode)) {
-        ::SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
-      } else {
-        interactive_ = false;
-      }
-    }
+    platformState_->hOut = hOut;
+    platformState_->savedOutMode = mode;
+    platformState_->modeSaved = true;
+    ::SetConsoleMode(hOut, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
   }
 #else
   interactive_ =
       (::isatty(STDIN_FILENO) != 0) && (::isatty(STDOUT_FILENO) != 0);
+  if (interactive_) {
+    if (::tcgetattr(STDIN_FILENO, &platformState_->oldAttr) == 0) {
+      termios raw = platformState_->oldAttr;
+      raw.c_lflag &= static_cast<tcflag_t>(~(ICANON | ECHO));
+      raw.c_cc[VMIN] = 1;
+      raw.c_cc[VTIME] = 0;
+      if (::tcsetattr(STDIN_FILENO, TCSANOW, &raw) == 0) {
+        platformState_->rawActive = true;
+      }
+    }
+  }
 #endif
 }
+
+ConsoleUI::~ConsoleUI() = default;
 
 bool ConsoleUI::isInteractive() const noexcept { return interactive_; }
 
@@ -290,16 +307,17 @@ bool ConsoleUI::readLine(std::string &outLine,
 
     if (!utf8Char.empty()) {
       std::lock_guard<std::mutex> lock(uiMutex_);
-      inputBuffer_ += utf8Char;
-      std::cout << utf8Char << std::flush;
+      if (inputBuffer_.size() + utf8Char.size() <= kMaxInputBufferBytes) {
+        inputBuffer_ += utf8Char;
+        std::cout << utf8Char << std::flush;
+      }
     }
   }
   return false;
 
 #else
   // Trường hợp 3: Terminal tương tác trên Linux / macOS (POSIX)
-  RawTermiosGuard rawGuard;
-
+  // Raw termios mode được giữ xuyên suốt vòng đời ConsoleUI qua platformState_.
   while (running.load()) {
     pollfd pfd{};
     pfd.fd = STDIN_FILENO;
@@ -376,8 +394,10 @@ bool ConsoleUI::readLine(std::string &outLine,
 
     {
       std::lock_guard<std::mutex> lock(uiMutex_);
-      inputBuffer_ += utf8Char;
-      std::cout << utf8Char << std::flush;
+      if (inputBuffer_.size() + utf8Char.size() <= kMaxInputBufferBytes) {
+        inputBuffer_ += utf8Char;
+        std::cout << utf8Char << std::flush;
+      }
     }
   }
   return false;

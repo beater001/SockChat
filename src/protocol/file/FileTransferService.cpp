@@ -3,12 +3,28 @@
 #include "protocol/TcpPacketIO.hpp"
 #include "protocol/file/Crc32.hpp"
 #include <algorithm>
+#include <cctype>
+#include <cstdio>
 #include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
 #include <sstream>
 #include <utility>
+#ifdef _WIN32
+  #ifndef WIN32_LEAN_AND_MEAN
+    #define WIN32_LEAN_AND_MEAN
+  #endif
+  #ifndef NOMINMAX
+    #define NOMINMAX
+  #endif
+  #include <fcntl.h>
+  #include <io.h>
+  #include <windows.h>
+#else
+  #include <fcntl.h>
+  #include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -21,14 +37,122 @@ constexpr std::size_t MAX_LOCAL_FILE_NAME_LENGTH = 200;
 struct ReservedPart {
   fs::path finalPath;
   fs::path partPath;
-  std::ofstream out;
+  FILE *file = nullptr;
+
+  ReservedPart() = default;
+  ReservedPart(const ReservedPart &) = delete;
+  ReservedPart &operator=(const ReservedPart &) = delete;
+  ReservedPart(ReservedPart &&other) noexcept
+      : finalPath(std::move(other.finalPath)),
+        partPath(std::move(other.partPath)), file(other.file) {
+    other.file = nullptr;
+  }
+  ReservedPart &operator=(ReservedPart &&other) noexcept {
+    if (this == &other)
+      return *this;
+    close();
+    finalPath = std::move(other.finalPath);
+    partPath = std::move(other.partPath);
+    file = other.file;
+    other.file = nullptr;
+    return *this;
+  }
+  ~ReservedPart() { close(); }
+
+  bool close() noexcept {
+    if (!file)
+      return true;
+    const int rc = std::fclose(file);
+    file = nullptr;
+    return rc == 0;
+  }
 };
 
-void removePartFile(std::ofstream &out, const fs::path &partPath) {
-  if (out.is_open())
-    out.close();
+FILE *createExclusivePartFile(const fs::path &partPath) {
+#ifdef _WIN32
+  const std::wstring wpath = partPath.wstring();
+  HANDLE h = ::CreateFileW(
+      wpath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+      FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (h == INVALID_HANDLE_VALUE) {
+    return nullptr;
+  }
+  const int fd = ::_open_osfhandle(reinterpret_cast<intptr_t>(h), _O_WRONLY | _O_BINARY);
+  if (fd == -1) {
+    ::CloseHandle(h);
+    return nullptr;
+  }
+  FILE *fp = ::_fdopen(fd, "wb");
+  if (!fp) {
+    ::_close(fd);
+    return nullptr;
+  }
+  return fp;
+#else
+  const std::string pathStr = partPath.string();
+  int flags = O_WRONLY | O_CREAT | O_EXCL;
+#ifdef O_NOFOLLOW
+  flags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+  flags |= O_CLOEXEC;
+#endif
+  const int fd = ::open(pathStr.c_str(), flags, 0644);
+  if (fd < 0) {
+    return nullptr;
+  }
+  FILE *fp = ::fdopen(fd, "wb");
+  if (!fp) {
+    ::close(fd);
+    return nullptr;
+  }
+  return fp;
+#endif
+}
+
+bool moveFileNoReplace(const fs::path &src, const fs::path &dst) {
+#ifdef _WIN32
+  const std::wstring srcW = src.wstring();
+  const std::wstring dstW = dst.wstring();
+  // Passing flags=0 avoids MOVEFILE_REPLACE_EXISTING.
+  return ::MoveFileExW(srcW.c_str(), dstW.c_str(), 0) != 0;
+#else
+  const std::string srcStr = src.string();
+  const std::string dstStr = dst.string();
+  // Atomic no-overwrite rename via hard link + unlink.
+  if (::link(srcStr.c_str(), dstStr.c_str()) != 0) {
+    return false;
+  }
+  if (::unlink(srcStr.c_str()) != 0) {
+    // Destination now exists and contains complete verified data.
+    return true;
+  }
+  return true;
+#endif
+}
+
+bool isWindowsReservedName(const std::string &name) {
+  const std::size_t dotPos = name.find('.');
+  std::string stem = (dotPos == std::string::npos) ? name : name.substr(0, dotPos);
+  while (!stem.empty() && (stem.back() == ' ' || stem.back() == '.')) {
+    stem.pop_back();
+  }
+  std::transform(stem.begin(), stem.end(), stem.begin(), [](unsigned char c) {
+    return static_cast<char>(std::toupper(c));
+  });
+  if (stem == "CON" || stem == "PRN" || stem == "AUX" || stem == "NUL") {
+    return true;
+  }
+  if (stem.size() == 4 && (stem.compare(0, 3, "COM") == 0 || stem.compare(0, 3, "LPT") == 0)) {
+    return stem[3] >= '1' && stem[3] <= '9';
+  }
+  return false;
+}
+
+void removePartFile(ReservedPart &part) {
+  (void)part.close();
   std::error_code ec;
-  fs::remove(partPath, ec);
+  fs::remove(part.partPath, ec);
 }
 
 std::string clampUtf8Bytes(const std::string &value, std::size_t maxBytes) {
@@ -118,12 +242,12 @@ bool reserveDownloadPaths(const fs::path &dir, const std::string &cleanName,
         fs::exists(part, checkEc) || checkEc) {
       continue;
     }
-    std::ofstream file(part, std::ios::binary | std::ios::trunc);
-    if (!file.is_open())
+    FILE *fp = createExclusivePartFile(part);
+    if (!fp)
       continue;
     outPart.finalPath = candidate;
     outPart.partPath = part;
-    outPart.out = std::move(file);
+    outPart.file = fp;
     return true;
   }
   outError = "Failed to allocate unique file name in downloads directory.";
@@ -451,9 +575,9 @@ bool FileTransferService::runReceiveProtocol(const TcpSocket &sock,
         out.message = "Chunk offset or size exceeds FileMeta";
         break;
       }
-      part.out.write(reinterpret_cast<const char *>(chunk.data.data()),
-                     static_cast<std::streamsize>(chunk.data.size()));
-      if (!part.out.good()) {
+      if (!chunk.data.empty() &&
+          std::fwrite(chunk.data.data(), 1, chunk.data.size(), part.file) !=
+              chunk.data.size()) {
         out.ackStatus = FileAckStatus::IoError;
         out.message = "Disk write failed";
         break;
@@ -478,23 +602,17 @@ bool FileTransferService::runReceiveProtocol(const TcpSocket &sock,
         out.message = "CRC32 checksum mismatch";
         break;
       }
-      part.out.flush();
-      part.out.close(); // Must close stream before fs::rename on Windows.
-      if (part.out.fail()) {
+      const bool flushed = (std::fflush(part.file) == 0) &&
+                           (std::ferror(part.file) == 0);
+      const bool closed = part.close(); // Must close before move on Windows.
+      if (!flushed || !closed) {
         out.ackStatus = FileAckStatus::IoError;
         out.message = "Failed to flush downloaded file";
         break;
       }
-      std::error_code ec;
-      if (fs::exists(part.finalPath, ec) || ec) {
+      if (!moveFileNoReplace(part.partPath, part.finalPath)) {
         out.ackStatus = FileAckStatus::IoError;
         out.message = "Destination file appeared during transfer";
-        break;
-      }
-      fs::rename(part.partPath, part.finalPath, ec);
-      if (ec) {
-        out.ackStatus = FileAckStatus::IoError;
-        out.message = "Failed to save downloaded file";
         break;
       }
       out.finalPath = part.finalPath.string();
@@ -518,7 +636,7 @@ bool FileTransferService::runReceiveProtocol(const TcpSocket &sock,
     }
   }
 
-  removePartFile(part.out, part.partPath);
+  removePartFile(part);
   return false;
 }
 
@@ -527,6 +645,17 @@ void FileTransferService::handleAcceptedFileConnection(
     const FileMetaPacket &meta) {
   if (!sock || !sock->isValid())
     return;
+  if (!running_.load()) {
+    sock->shutdownSocket();
+    sock->closeSocket();
+    return;
+  }
+  if (meta.transferId == 0) {
+    sendAck(*sock, 0, FileAckStatus::IoError, "Invalid transferId");
+    sock->shutdownSocket();
+    sock->closeSocket();
+    return;
+  }
 
   registerActiveSocket(sock);
   const std::string cleanName = sanitizeFileName(meta.fileName);
@@ -591,15 +720,29 @@ std::string FileTransferService::sanitizeFileName(const std::string &raw) {
                       rawCh == '"' || rawCh == '<' || rawCh == '>');
     out.push_back(bad ? '_' : rawCh);
   }
+  while (!out.empty() && (out.back() == ' ' || out.back() == '.')) {
+    out.pop_back();
+  }
   if (out.empty() || out == "." || out == "..")
     return "received_file";
   out = clampLocalFileName(out, MAX_LOCAL_FILE_NAME_LENGTH);
-  return out.empty() ? "received_file" : out;
+  while (!out.empty() && (out.back() == ' ' || out.back() == '.')) {
+    out.pop_back();
+  }
+  if (out.empty() || out == "." || out == "..")
+    return "received_file";
+  if (isWindowsReservedName(out)) {
+    out = "_" + out;
+  }
+  return out;
 }
 
 std::string FileTransferService::formatByteSize(std::uint64_t bytes) {
   std::ostringstream oss;
-  if (bytes >= 1024ULL * 1024ULL) {
+  if (bytes >= 1024ULL * 1024ULL * 1024ULL) {
+    oss << std::fixed << std::setprecision(1)
+        << (static_cast<double>(bytes) / (1024.0 * 1024.0 * 1024.0)) << " GB";
+  } else if (bytes >= 1024ULL * 1024ULL) {
     oss << std::fixed << std::setprecision(1)
         << (static_cast<double>(bytes) / (1024.0 * 1024.0)) << " MB";
   } else if (bytes >= 1024ULL) {

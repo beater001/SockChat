@@ -130,9 +130,9 @@ public:
   void stop() {
     running_.store(false);
     listener_.shutdownSocket();
-    listener_.closeSocket();
     if (acceptThread_.joinable())
       acceptThread_.join();
+    listener_.closeSocket();
     for (auto &w : workers_) {
       if (w.joinable())
         w.join();
@@ -1081,6 +1081,18 @@ bool testStopCancelsInFlightSend() {
   return true;
 }
 
+bool testSanitizeFileNameEdgeCases() {
+  const std::string dotOverflow = std::string("..") + std::string(210, static_cast<char>(0x80));
+  CHECK(FileTransferService::sanitizeFileName(dotOverflow) == "received_file");
+  CHECK(FileTransferService::sanitizeFileName("...  ") == "received_file");
+  CHECK(FileTransferService::sanitizeFileName("CON") == "_CON");
+  CHECK(FileTransferService::sanitizeFileName("nul.txt") == "_nul.txt");
+  CHECK(FileTransferService::sanitizeFileName("COM1.log") == "_COM1.log");
+  CHECK(FileTransferService::sanitizeFileName("report.pdf. ") == "report.pdf");
+  std::cout << "[PASS] testSanitizeFileNameEdgeCases\n";
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -1107,6 +1119,8 @@ int main() {
   if (!testPathTraversalSanitizationAndShutdownCleanup())
     return 1;
   if (!testStopCancelsInFlightSend())
+    return 1;
+  if (!testSanitizeFileNameEdgeCases())
     return 1;
 
   std::cout << "All FileTransfer tests passed!\n";

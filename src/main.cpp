@@ -52,12 +52,18 @@ BOOL WINAPI handleWindowsConsoleCtrl(DWORD ctrlType) {
 #endif
 
 void installSignalHandlers() {
-  std::signal(SIGINT, handlePosixSignal);
-#ifndef _WIN32
-  std::signal(SIGTERM, handlePosixSignal);
-#endif
+  static_assert(std::atomic<bool>::is_always_lock_free,
+                "g_running must be lock-free for signal safety");
 #ifdef _WIN32
+  std::signal(SIGINT, handlePosixSignal);
   ::SetConsoleCtrlHandler(handleWindowsConsoleCtrl, TRUE);
+#else
+  struct sigaction sa{};
+  sa.sa_handler = handlePosixSignal;
+  sigemptyset(&sa.sa_mask);
+  sa.sa_flags = 0; // Disable SA_RESTART so blocking stdin reads wake on signal.
+  (void)::sigaction(SIGINT, &sa, nullptr);
+  (void)::sigaction(SIGTERM, &sa, nullptr);
 #endif
 }
 
@@ -100,15 +106,7 @@ std::string toLowerAscii(std::string s) {
 // Làm sạch tên hiển thị của mình: bỏ ký tự điều khiển và giới hạn tối đa 32 byte
 // (cắt đúng ranh giới UTF-8 để không làm lỗi chữ tiếng Việt ở cuối tên).
 std::string sanitizeDisplayName(const std::string &raw) {
-  std::string cleaned;
-  cleaned.reserve(raw.size());
-  for (char rawCh : raw) {
-    const auto u = static_cast<unsigned char>(rawCh);
-    if (u < 32 || u == 127) {
-      continue;
-    }
-    cleaned.push_back(rawCh);
-  }
+  std::string cleaned = ChatService::sanitizeChatText(raw);
   cleaned = trimSpaces(cleaned);
   if (cleaned.size() > DISCOVERY_NAME_SIZE) {
     std::size_t cut = DISCOVERY_NAME_SIZE;
@@ -160,8 +158,9 @@ struct CliOptions {
 };
 
 void printCliUsage(const char *progName) {
+  const char *prog = (progName && progName[0] != '\0') ? progName : "sockchat";
   std::cout
-      << "Usage: " << progName << " [options]\n"
+      << "Usage: " << prog << " [options]\n"
       << "Options:\n"
       << "  --name <name>         Display name on LAN (default: Anonymous, max 32 bytes)\n"
       << "  --port <tcpPort>      TCP listen port (default: auto-pick free port 5000..5030)\n"
@@ -173,11 +172,19 @@ void printCliUsage(const char *progName) {
 
 bool parsePortNumber(const std::string &raw, std::uint16_t &outPort,
                      bool allowZero) {
+  if (raw.empty()) {
+    return false;
+  }
+  for (char ch : raw) {
+    if (!std::isdigit(static_cast<unsigned char>(ch))) {
+      return false;
+    }
+  }
   try {
     std::size_t idx = 0;
-    const int val = std::stoi(raw, &idx);
-    const int minVal = allowZero ? 0 : 1;
-    if (idx != raw.size() || val < minVal || val > 65535) {
+    const unsigned long val = std::stoul(raw, &idx);
+    const unsigned long minVal = allowZero ? 0UL : 1UL;
+    if (idx != raw.size() || val < minVal || val > 65535UL) {
       return false;
     }
     outPort = static_cast<std::uint16_t>(val);
@@ -518,12 +525,13 @@ void handleStatusCommand(const std::string &arg, ConsoleUI &ui,
 int main(int argc, char *argv[]) {
   // 1. Đọc và kiểm tra tham số dòng lệnh
   CliOptions opts;
+  const char *progName = (argc > 0 && argv[0]) ? argv[0] : "sockchat";
   if (!parseCliArgs(argc, argv, opts)) {
-    printCliUsage(argv[0]);
+    printCliUsage(progName);
     return 1;
   }
   if (opts.showHelp) {
-    printCliUsage(argv[0]);
+    printCliUsage(progName);
     return 0;
   }
 
@@ -569,6 +577,15 @@ int main(int argc, char *argv[]) {
 
   TcpAcceptor tcpAcceptor;
 
+  auto shutdownServices = [&]() {
+    discovery.stop();
+    chatService.beginShutdown();
+    fileService.beginShutdown();
+    tcpAcceptor.stop();
+    chatService.stop();
+    fileService.stop();
+  };
+
   // --- Nối callback từ ChatService ra màn hình ConsoleUI ---
   ChatCallbacks chatCbs;
   chatCbs.onMessage = [&](std::uint32_t /*peerId*/, const std::string &peerName,
@@ -587,8 +604,6 @@ int main(int argc, char *argv[]) {
                                bool /*clearedCurrentPartner*/) {
     if (notice.empty()) {
       ui.printLine("[*] Chat session with " + peerName + " ended.");
-    } else if (notice.front() == '[') {
-      ui.printLine(notice);
     } else {
       ui.printLine("[*] " + notice);
     }
@@ -645,9 +660,14 @@ int main(int argc, char *argv[]) {
                  peerStatusToString(p.status));
   };
   discCbs.onPeerOffline = [&](const PeerInfo &p) {
+    PeerInfo activePartner;
+    const bool wasActive = chatService.getCurrentPartner(activePartner) &&
+                           activePartner.peerId == p.peerId;
     chatService.handlePeerOffline(p.peerId);
-    ui.printLine("[-] " + p.name + " (" + p.ip + ":" +
-                 std::to_string(p.tcpPort) + ") went offline");
+    if (!wasActive) {
+      ui.printLine("[-] " + p.name + " (" + p.ip + ":" +
+                   std::to_string(p.tcpPort) + ") went offline");
+    }
   };
   discCbs.onPeerStatusChanged = [&](const PeerInfo &p) {
     ui.printLine("[~] " + p.name + " (" + p.ip + ":" +
@@ -673,21 +693,17 @@ int main(int argc, char *argv[]) {
     fileService.handleAcceptedFileConnection(std::move(sock), remoteIp, meta);
   };
 
-  // Nếu nhánh của Trọng chưa merge TcpAcceptor (hàm start() stub trả về false và tự đóng socket),
-  // ta giữ tạm cổng TCP bằng fallbackPortGuard để khi bạn mở 2 cửa sổ test trên cùng máy
-  // cửa sổ thứ 2 vẫn tự động nhảy sang cổng 5001 thay vì trùng 5000.
-  TcpSocket fallbackPortGuard;
-  const bool acceptorStarted =
-      tcpAcceptor.start(std::move(tcpListener), std::move(tcpCbs));
-  if (!acceptorStarted) {
-    fallbackPortGuard.createListener(actualTcpPort, TCP_LISTEN_BACKLOG);
+  if (!tcpAcceptor.start(std::move(tcpListener), std::move(tcpCbs))) {
+    std::cerr << "[!] Failed to start TCP acceptor on port " << actualTcpPort
+              << ".\n";
+    shutdownServices();
+    return 1;
   }
 
   if (!discovery.start()) {
     std::cerr << "[!] Failed to start UDP Discovery on port " << opts.udpPort
               << ".\n";
-    tcpAcceptor.stop();
-    fallbackPortGuard.closeSocket();
+    shutdownServices();
     return 1;
   }
 
@@ -702,15 +718,9 @@ int main(int argc, char *argv[]) {
            << "[*] TCP Port  : " << actualTcpPort << "\n"
            << "[*] UDP Port  : " << opts.udpPort << " (broadcast "
            << opts.broadcastIp << ")\n"
-           << "[*] Downloads : " << opts.downloadsDir << "\n";
-    if (!acceptorStarted) {
-      banner << "[!] Note      : TcpAcceptor is not active yet (stub mode).\n";
-    }
-    banner << "Type /help to see all commands.";
+           << "[*] Downloads : " << opts.downloadsDir << "\n"
+           << "Type /help to see all commands.";
     ui.printLine(banner.str());
-  }
-  if (!ui.isInteractive()) {
-    // Ở chế độ interactive, ui.printLine() phía trên đã vẽ sẵn "> " ở cuối.
   }
 
   // 6. Vòng lặp đọc và xử lý 8 lệnh CLI của người dùng
@@ -778,17 +788,7 @@ int main(int argc, char *argv[]) {
   }
 
   // 7. Tắt toàn bộ các dịch vụ theo ĐÚNG THỨ TỰ hợp đồng để không bị treo luồng (deadlock):
-  //    (1) Dừng UDP Discovery trước (kịp phát gói Offline báo cho các máy khác biết mình thoát).
-  //    (2) Báo beginShutdown() cho Chat & File để ngắt các socket đang chờ đọc dữ liệu.
-  //    (3) Dừng TcpAcceptor (join luồng lắng nghe và các luồng nhận kết nối đến).
-  //    (4) Gọi stop() cho Chat & File (join các luồng kết nối gọi đi).
-  discovery.stop();
-  chatService.beginShutdown();
-  fileService.beginShutdown();
-  tcpAcceptor.stop();
-  fallbackPortGuard.closeSocket();
-  chatService.stop();
-  fileService.stop();
+  shutdownServices();
 
   if (ui.isInteractive()) {
     std::cout << "\r\033[K[*] SockChat exited cleanly.\n" << std::flush;

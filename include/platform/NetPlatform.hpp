@@ -10,8 +10,13 @@ using NetResult = std::ptrdiff_t;
   #endif
   #include <algorithm>
   #include <climits>
+  #include <cstdint>
+  #include <string>
+  #include <vector>
   #include <winsock2.h>
   #include <ws2tcpip.h>
+  #include <iphlpapi.h>
+  #include <process.h>
 
   using SocketHandle = SOCKET;
   using SockLen = int;
@@ -24,6 +29,15 @@ using NetResult = std::ptrdiff_t;
   #ifndef SIO_UDP_CONNRESET
     #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
   #endif
+
+  struct NetIpv4Broadcast {
+    std::string localIp;
+    std::string broadcastIp;
+  };
+
+  inline std::uint32_t netCurrentProcessId() noexcept {
+    return static_cast<std::uint32_t>(::_getpid());
+  }
 
   inline bool netInit() {
     WSADATA wsa{};
@@ -43,6 +57,10 @@ using NetResult = std::ptrdiff_t;
   inline bool netIsWouldBlock(int err) { return err == WSAEWOULDBLOCK; }
   inline bool netIsInProgress(int err) { return err == WSAEWOULDBLOCK; }
   inline bool netIsTimedOut(int err) { return err == WSAETIMEDOUT; }
+  inline bool netIsFatalAcceptError(int err) {
+    return err == WSAENOTSOCK || err == WSAEINVAL || err == WSAEMFILE ||
+           err == WSAENOBUFS || err == WSAEFAULT;
+  }
 
   inline void netConfigureSocketDefaults(SocketHandle s, bool isUdp) {
     if (isUdp) {
@@ -56,6 +74,12 @@ using NetResult = std::ptrdiff_t;
   inline bool netSetReuseAddr(SocketHandle s, bool enable = true) {
     int yes = enable ? 1 : 0;
     return setsockopt(s, SOL_SOCKET, SO_REUSEADDR,
+                      reinterpret_cast<const char *>(&yes), sizeof(yes)) == 0;
+  }
+
+  inline bool netSetTcpExclusiveAddr(SocketHandle s, bool enable = true) {
+    int yes = enable ? 1 : 0;
+    return setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE,
                       reinterpret_cast<const char *>(&yes), sizeof(yes)) == 0;
   }
 
@@ -150,8 +174,7 @@ using NetResult = std::ptrdiff_t;
   inline NetResult netSend(SocketHandle s, const void *buf, std::size_t len,
                            int flags = 0) {
     int safeLen = static_cast<int>(std::min<std::size_t>(len, INT_MAX));
-    return ::send(s, static_cast<const char *>(buf), safeLen,
-                  flags | NET_SEND_FLAGS);
+    return ::send(s, static_cast<const char *>(buf), safeLen, flags);
   }
 
   inline NetResult netRecvFrom(SocketHandle s, void *buf, std::size_t len,
@@ -164,23 +187,101 @@ using NetResult = std::ptrdiff_t;
                              const sockaddr *addr, SockLen addrLen,
                              int flags = 0) {
     int safeLen = static_cast<int>(std::min<std::size_t>(len, INT_MAX));
-    return ::sendto(s, static_cast<const char *>(buf), safeLen,
-                    flags | NET_SEND_FLAGS, addr, addrLen);
+    return ::sendto(s, static_cast<const char *>(buf), safeLen, flags, addr,
+                    addrLen);
+  }
+
+  inline std::vector<NetIpv4Broadcast> netGetIpv4Broadcasts() {
+    std::vector<NetIpv4Broadcast> result;
+    ULONG bufSize = 15 * 1024;
+    std::vector<unsigned char> buf;
+    const ULONG flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST |
+                        GAA_FLAG_SKIP_DNS_SERVER;
+    ULONG ret = ERROR_BUFFER_OVERFLOW;
+    for (int attempt = 0; attempt < 3 && ret == ERROR_BUFFER_OVERFLOW; ++attempt) {
+      buf.resize(bufSize);
+      ret = ::GetAdaptersAddresses(
+          AF_INET, flags, nullptr,
+          reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data()), &bufSize);
+    }
+    if (ret != NO_ERROR) {
+      return result;
+    }
+
+    for (auto *adapter = reinterpret_cast<IP_ADAPTER_ADDRESSES *>(buf.data());
+         adapter != nullptr; adapter = adapter->Next) {
+      if (adapter->OperStatus != IfOperStatusUp ||
+          adapter->IfType == IF_TYPE_SOFTWARE_LOOPBACK) {
+        continue;
+      }
+      for (auto *ua = adapter->FirstUnicastAddress; ua != nullptr;
+           ua = ua->Next) {
+        if (!ua->Address.lpSockaddr ||
+            ua->Address.lpSockaddr->sa_family != AF_INET) {
+          continue;
+        }
+        const ULONG prefixLen = ua->OnLinkPrefixLength;
+        if (prefixLen == 0 || prefixLen >= 32) {
+          continue;
+        }
+        const auto *sin =
+            reinterpret_cast<const sockaddr_in *>(ua->Address.lpSockaddr);
+        const std::uint32_t ipHost = ntohl(sin->sin_addr.s_addr);
+        if (ipHost == 0 || (ipHost >> 24) == 127) {
+          continue;
+        }
+        const std::uint32_t maskHost = 0xFFFFFFFFu << (32u - prefixLen);
+        const std::uint32_t bcastHost = (ipHost & maskHost) | (~maskHost);
+        if (bcastHost == 0 || bcastHost == 0xFFFFFFFFu) {
+          continue;
+        }
+
+        in_addr localIn{};
+        localIn.s_addr = sin->sin_addr.s_addr;
+        in_addr bcastIn{};
+        bcastIn.s_addr = htonl(bcastHost);
+        char localBuf[INET_ADDRSTRLEN]{};
+        char bcastBuf[INET_ADDRSTRLEN]{};
+        if (::inet_ntop(AF_INET, &localIn, localBuf, sizeof(localBuf)) ==
+                nullptr ||
+            ::inet_ntop(AF_INET, &bcastIn, bcastBuf, sizeof(bcastBuf)) ==
+                nullptr) {
+          continue;
+        }
+        std::string bcastStr(bcastBuf);
+        const bool exists = std::any_of(
+            result.begin(), result.end(),
+            [&bcastStr](const NetIpv4Broadcast &entry) {
+              return entry.broadcastIp == bcastStr;
+            });
+        if (!exists) {
+          result.push_back({std::string(localBuf), std::move(bcastStr)});
+        }
+      }
+    }
+    return result;
   }
 #else
+  #include <algorithm>
   #include <arpa/inet.h>
   #include <cerrno>
   #include <chrono>
   #include <csignal>
+  #include <cstdint>
   #include <fcntl.h>
+  #include <ifaddrs.h>
+  #include <mutex>
+  #include <net/if.h>
   #include <netdb.h>
   #include <netinet/in.h>
   #include <netinet/tcp.h>
   #include <poll.h>
+  #include <string>
   #include <sys/socket.h>
   #include <sys/time.h>
   #include <sys/types.h>
   #include <unistd.h>
+  #include <vector>
   using SocketHandle = int;
   using SockLen = socklen_t;
   constexpr SocketHandle INVALID_SOCK = -1;
@@ -195,8 +296,25 @@ using NetResult = std::ptrdiff_t;
     constexpr int NET_SEND_FLAGS = 0;
   #endif
 
+  struct NetIpv4Broadcast {
+    std::string localIp;
+    std::string broadcastIp;
+  };
+
+  inline std::uint32_t netCurrentProcessId() noexcept {
+    return static_cast<std::uint32_t>(::getpid());
+  }
+
   inline bool netInit() {
-    std::signal(SIGPIPE, SIG_IGN);
+    #if !defined(MSG_NOSIGNAL) && !defined(SO_NOSIGPIPE)
+      static std::once_flag sigpipeOnce;
+      std::call_once(sigpipeOnce, []() {
+        struct sigaction sa{};
+        sa.sa_handler = SIG_IGN;
+        sigemptyset(&sa.sa_mask);
+        (void)::sigaction(SIGPIPE, &sa, nullptr);
+      });
+    #endif
     return true;
   }
   inline void netCleanup() {}
@@ -217,6 +335,10 @@ using NetResult = std::ptrdiff_t;
   inline bool netIsTimedOut(int err) {
     return err == ETIMEDOUT || err == EAGAIN || err == EWOULDBLOCK;
   }
+  inline bool netIsFatalAcceptError(int err) {
+    return err == EBADF || err == EINVAL || err == EMFILE || err == ENFILE ||
+           err == ENOTSOCK || err == ENOBUFS || err == ENOMEM || err == EFAULT;
+  }
 
   inline void netConfigureSocketDefaults(SocketHandle s, bool) {
     #ifdef SO_NOSIGPIPE
@@ -232,13 +354,28 @@ using NetResult = std::ptrdiff_t;
     return setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0;
   }
 
+  inline bool netSetTcpExclusiveAddr(SocketHandle s, bool enable = true) {
+    return netSetReuseAddr(s, enable);
+  }
+
   inline bool netSetUdpReuseAddr(SocketHandle s, bool enable = true) {
     int yes = enable ? 1 : 0;
-    bool res = setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) == 0;
+    if (setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof(yes)) != 0) {
+      return false;
+    }
     #ifdef SO_REUSEPORT
-      res = res && setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)) == 0;
+      if (setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)) != 0) {
+        const int savedErr = errno;
+        if (savedErr == ENOPROTOOPT) {
+          return true;
+        }
+        int undo = enable ? 0 : 1;
+        (void)setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &undo, sizeof(undo));
+        errno = savedErr;
+        return false;
+      }
     #endif
-    return res;
+    return true;
   }
 
   inline bool netSetBroadcast(SocketHandle s, bool enable = true) {
@@ -289,24 +426,38 @@ using NetResult = std::ptrdiff_t;
             ? std::chrono::steady_clock::now() +
                   std::chrono::milliseconds(timeoutMs)
             : std::chrono::steady_clock::time_point{};
+    bool firstAttempt = true;
     for (;;) {
       int remainingMs = -1;
       if (timeoutMs >= 0) {
-        const auto now = std::chrono::steady_clock::now();
-        if (now >= deadline)
-          return 0;
-        remainingMs = static_cast<int>(
-            std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-                .count());
-        if (remainingMs == 0 && timeoutMs > 0)
-          remainingMs = 1;
+        if (timeoutMs == 0) {
+          if (!firstAttempt)
+            return 0;
+          remainingMs = 0;
+        } else {
+          const auto now = std::chrono::steady_clock::now();
+          if (now >= deadline)
+            return 0;
+          remainingMs = static_cast<int>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(deadline -
+                                                                    now)
+                  .count());
+          if (remainingMs == 0)
+            remainingMs = 1;
+        }
       }
+      firstAttempt = false;
       pollfd pfd{};
       pfd.fd = s;
       pfd.events = events;
       const int rc = ::poll(&pfd, 1, remainingMs);
-      if (rc > 0)
+      if (rc > 0) {
+        if ((pfd.revents & POLLNVAL) != 0) {
+          errno = EBADF;
+          return -1;
+        }
         return 1;
+      }
       if (rc == 0)
         return 0;
       if (errno == EINTR)
@@ -339,5 +490,70 @@ using NetResult = std::ptrdiff_t;
                              const sockaddr *addr, SockLen addrLen,
                              int flags = 0) {
     return ::sendto(s, buf, len, flags | NET_SEND_FLAGS, addr, addrLen);
+  }
+
+  inline std::vector<NetIpv4Broadcast> netGetIpv4Broadcasts() {
+    std::vector<NetIpv4Broadcast> result;
+    ifaddrs *ifList = nullptr;
+    if (::getifaddrs(&ifList) != 0 || ifList == nullptr) {
+      return result;
+    }
+    for (ifaddrs *ifa = ifList; ifa != nullptr; ifa = ifa->ifa_next) {
+      if (!ifa->ifa_addr || ifa->ifa_addr->sa_family != AF_INET) {
+        continue;
+      }
+      if ((ifa->ifa_flags & IFF_UP) == 0 ||
+          (ifa->ifa_flags & IFF_LOOPBACK) != 0 ||
+          (ifa->ifa_flags & IFF_BROADCAST) == 0) {
+        continue;
+      }
+      const auto *localSin =
+          reinterpret_cast<const sockaddr_in *>(ifa->ifa_addr);
+      const std::uint32_t ipHost = ntohl(localSin->sin_addr.s_addr);
+      if (ipHost == 0 || (ipHost >> 24) == 127) {
+        continue;
+      }
+
+      std::uint32_t bcastNet = 0;
+      if (ifa->ifa_broadaddr && ifa->ifa_broadaddr->sa_family == AF_INET) {
+        bcastNet =
+            reinterpret_cast<const sockaddr_in *>(ifa->ifa_broadaddr)
+                ->sin_addr.s_addr;
+      }
+      if ((bcastNet == 0 || bcastNet == INADDR_BROADCAST) &&
+          ifa->ifa_netmask && ifa->ifa_netmask->sa_family == AF_INET) {
+        const std::uint32_t maskNet =
+            reinterpret_cast<const sockaddr_in *>(ifa->ifa_netmask)
+                ->sin_addr.s_addr;
+        if (maskNet != 0 && maskNet != 0xFFFFFFFFu) {
+          bcastNet = (localSin->sin_addr.s_addr & maskNet) | (~maskNet);
+        }
+      }
+      if (bcastNet == 0 || bcastNet == INADDR_BROADCAST) {
+        continue;
+      }
+
+      in_addr bcastIn{};
+      bcastIn.s_addr = bcastNet;
+      char localBuf[INET_ADDRSTRLEN]{};
+      char bcastBuf[INET_ADDRSTRLEN]{};
+      if (::inet_ntop(AF_INET, &localSin->sin_addr, localBuf,
+                      sizeof(localBuf)) == nullptr ||
+          ::inet_ntop(AF_INET, &bcastIn, bcastBuf, sizeof(bcastBuf)) ==
+              nullptr) {
+        continue;
+      }
+      std::string bcastStr(bcastBuf);
+      const bool exists = std::any_of(
+          result.begin(), result.end(),
+          [&bcastStr](const NetIpv4Broadcast &entry) {
+            return entry.broadcastIp == bcastStr;
+          });
+      if (!exists) {
+        result.push_back({std::string(localBuf), std::move(bcastStr)});
+      }
+    }
+    ::freeifaddrs(ifList);
+    return result;
   }
 #endif

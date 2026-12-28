@@ -4,20 +4,52 @@
 #include "protocol/discovery/DiscoveryPacket.hpp"
 #include <algorithm>
 #include <array>
+#include <exception>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <thread>
 namespace {
+constexpr std::size_t kMaxTrackedPeers = 512;
+
 std::string sanitizePeerName(const std::string &raw) {
   std::string out;
   out.reserve(raw.size());
-  for (char rawCh : raw) {
-    const auto ch = static_cast<unsigned char>(rawCh);
+  for (std::size_t i = 0; i < raw.size(); ++i) {
+    const auto ch = static_cast<unsigned char>(raw[i]);
+    // Strip 8-bit UTF-8 C1 CSI (0xC2 0x9B)
+    if (ch == 0xC2 && i + 1 < raw.size() &&
+        static_cast<unsigned char>(raw[i + 1]) == 0x9B) {
+      ++i;
+      continue;
+    }
     if (ch < 32 || ch == 127)
       continue;
     out.push_back(static_cast<char>(ch));
     if (out.size() >= DISCOVERY_NAME_SIZE)
       break;
+  }
+  // Ensure we don't split a UTF-8 sequence when hitting DISCOVERY_NAME_SIZE
+  if (out.size() == DISCOVERY_NAME_SIZE && raw.size() > DISCOVERY_NAME_SIZE) {
+    std::size_t end = out.size();
+    while (end > 0 &&
+           (static_cast<unsigned char>(out[end - 1]) & 0xC0u) == 0x80u) {
+      --end;
+    }
+    if (end > 0 &&
+        (static_cast<unsigned char>(out[end - 1]) & 0xC0u) == 0xC0u) {
+      const unsigned char lead = static_cast<unsigned char>(out[end - 1]);
+      std::size_t need = 1;
+      if ((lead & 0xE0u) == 0xC0u)
+        need = 2;
+      else if ((lead & 0xF0u) == 0xE0u)
+        need = 3;
+      else if ((lead & 0xF8u) == 0xF0u)
+        need = 4;
+      if (out.size() - (end - 1) < need) {
+        out.resize(end - 1);
+      }
+    }
   }
   return out.empty() ? "Anonymous" : out;
 }
@@ -31,6 +63,31 @@ void invokeSafe(const Fn &fn, const Arg &arg) noexcept {
   } catch (...) {
   }
 }
+
+bool sendFromInterface(const std::string &localIp, const SockAddr &dest,
+                       const std::uint8_t *data, std::size_t size,
+                       int &outErr) {
+  UdpSocket nicSock;
+  if (!nicSock.openSocket(AF_INET)) {
+    outErr = nicSock.lastError();
+    return false;
+  }
+  if (!nicSock.setBroadcast(true)) {
+    outErr = nicSock.lastError();
+    return false;
+  }
+  SockAddr bindLocal(localIp, 0, AF_INET);
+  if (!bindLocal.isValid() || !nicSock.bindAddr(bindLocal)) {
+    outErr = nicSock.lastError();
+    return false;
+  }
+  if (nicSock.sendTo(dest, data, size) == SOCK_ERROR) {
+    outErr = nicSock.lastError();
+    return false;
+  }
+  outErr = 0;
+  return true;
+}
 } // namespace
 DiscoveryService::DiscoveryService(DiscoveryConfig config)
     : config_(std::move(config)) {
@@ -40,6 +97,8 @@ DiscoveryService::DiscoveryService(DiscoveryConfig config)
     config_.announceIntervalSec = 1;
   if (config_.peerTimeoutSec <= 0)
     config_.peerTimeoutSec = 1;
+  if (config_.peerTimeoutSec <= config_.announceIntervalSec)
+    config_.peerTimeoutSec = config_.announceIntervalSec + 1;
   localPeerId_ = generatePeerId();
 }
 DiscoveryService::~DiscoveryService() { stop(); }
@@ -48,8 +107,16 @@ std::uint32_t DiscoveryService::generatePeerId() {
   std::random_device rd;
   const auto nowTick = static_cast<std::uint64_t>(
       std::chrono::steady_clock::now().time_since_epoch().count());
-  std::seed_seq seed{rd(), rd(), static_cast<std::uint32_t>(nowTick),
-                     static_cast<std::uint32_t>(nowTick >> 32)};
+  const std::uint32_t pid = netCurrentProcessId();
+  const auto tidHash = static_cast<std::uint64_t>(
+      std::hash<std::thread::id>{}(std::this_thread::get_id()));
+  std::seed_seq seed{rd(),
+                     rd(),
+                     pid,
+                     static_cast<std::uint32_t>(nowTick),
+                     static_cast<std::uint32_t>(nowTick >> 32),
+                     static_cast<std::uint32_t>(tidHash),
+                     static_cast<std::uint32_t>(tidHash >> 32)};
   std::mt19937 rng(seed);
   std::uniform_int_distribution<std::uint32_t> dist(1u, 0xFFFFFFFFu);
   return dist(rng);
@@ -69,19 +136,30 @@ bool DiscoveryService::startLocked() {
   }
   broadcastAddr_ = SockAddr(config_.broadcastIp, config_.udpPort, AF_INET);
   if (!broadcastAddr_.isValid()) {
+    reportError("Invalid broadcast IP: " + config_.broadcastIp);
     return false;
   }
   if (!listenSock_.createListener(config_.udpPort)) {
+    const int err = listenSock_.lastError();
     listenSock_.closeSocket();
+    reportError("Failed to bind UDP discovery port " +
+                std::to_string(config_.udpPort) +
+                " (err=" + std::to_string(err) + ")");
     return false;
   }
   if (!listenSock_.setRecvTimeoutMs(500)) {
+    const int err = listenSock_.lastError();
     listenSock_.closeSocket();
+    reportError("Failed to set UDP recv timeout (err=" + std::to_string(err) +
+                ")");
     return false;
   }
   if (!sendSock_.openSocket(AF_INET) || !sendSock_.setBroadcast(true)) {
+    const int err = sendSock_.lastError();
     sendSock_.closeSocket();
     listenSock_.closeSocket();
+    reportError("Failed to configure UDP broadcast socket (err=" +
+                std::to_string(err) + ")");
     return false;
   }
   {
@@ -92,9 +170,15 @@ bool DiscoveryService::startLocked() {
     localPeerId_ = generatePeerId();
   }
   running_.store(true);
+  try {
+    listenThread_ = std::thread(&DiscoveryService::listenLoop, this);
+    maintenanceThread_ = std::thread(&DiscoveryService::maintenanceLoop, this);
+  } catch (const std::exception &) {
+    stopLocked();
+    reportError("Failed to start discovery worker threads");
+    return false;
+  }
   sendPresence(localStatus_.load());
-  listenThread_ = std::thread(&DiscoveryService::listenLoop, this);
-  maintenanceThread_ = std::thread(&DiscoveryService::maintenanceLoop, this);
   return true;
 }
 
@@ -126,10 +210,7 @@ void DiscoveryService::stopLocked() {
   }
 }
 
-
-bool DiscoveryService::isRunning() const noexcept{
-  return running_.load();
-}
+bool DiscoveryService::isRunning() const noexcept { return running_.load(); }
 std::uint32_t DiscoveryService::localPeerId() const noexcept {
   return localPeerId_;
 }
@@ -141,7 +222,6 @@ void DiscoveryService::setCallbacks(DiscoveryCallbacks callbacks) {
   callbacks_ = std::move(callbacks);
 }
 
-
 void DiscoveryService::setStatus(PeerStatus status) {
   if (status != PeerStatus::Online && status != PeerStatus::Away)
     return;
@@ -150,7 +230,6 @@ void DiscoveryService::setStatus(PeerStatus status) {
     sendPresence(status);
   }
 }
-
 
 std::vector<PeerInfo> DiscoveryService::getOnlinePeers() const {
   std::vector<PeerInfo> list;
@@ -170,41 +249,88 @@ std::vector<PeerInfo> DiscoveryService::getOnlinePeers() const {
 }
 
 bool DiscoveryService::sendPresence(PeerStatus status) {
-  DiscoveryPacket pkt;
-  pkt.name = config_.localName;
-  pkt.tcpPort = config_.localTcpPort;
-  pkt.status = status;
-  pkt.peerId = localPeerId_;
-  std::vector<std::uint8_t> bytes;
-  if (!pkt.serializeTo(bytes)) {
-    reportError("Failed to serialize DiscoveryPacket");
-    return false;
-  }
   bool sent = false;
   int lastErr = 0;
   {
     std::lock_guard<std::mutex> lock(sendMutex_);
     if (!sendSock_.isValid())
       return false;
-    if (status != PeerStatus::Offline && !running_.load())
+    const PeerStatus effectiveStatus =
+        (status == PeerStatus::Offline) ? PeerStatus::Offline
+                                        : localStatus_.load();
+    if (effectiveStatus != PeerStatus::Offline && !running_.load())
       return false;
-    if (sendSock_.sendTo(broadcastAddr_, bytes.data(), bytes.size()) !=
-        SOCK_ERROR) {
-      sent = true;
+
+    DiscoveryPacket pkt;
+    pkt.name = config_.localName;
+    pkt.tcpPort = config_.localTcpPort;
+    pkt.status = effectiveStatus;
+    pkt.peerId = localPeerId_;
+    std::vector<std::uint8_t> bytes;
+    if (!pkt.serializeTo(bytes)) {
+      lastErr = -1;
     } else if (config_.broadcastIp == "255.255.255.255") {
-      SockAddr loBcast("127.255.255.255", config_.udpPort, AF_INET);
-      if (sendSock_.sendTo(loBcast, bytes.data(), bytes.size()) != SOCK_ERROR) {
+      // Enumerate all active IPv4 interfaces so multi-homed Windows/Linux
+      // hosts (Wi-Fi + Ethernet, VPN, WSL, Hyper-V, VMware, VirtualBox)
+      // broadcast on every LAN subnet instead of only the default route NIC.
+      const auto nicTargets = netGetIpv4Broadcasts();
+      for (const auto &nic : nicTargets) {
+        SockAddr subnetBcast(nic.broadcastIp, config_.udpPort, AF_INET);
+        if (!subnetBcast.isValid())
+          continue;
+        int nicErr = 0;
+        if (sendFromInterface(nic.localIp, subnetBcast, bytes.data(),
+                              bytes.size(), nicErr)) {
+          sent = true;
+        } else if (sendSock_.sendTo(subnetBcast, bytes.data(), bytes.size()) !=
+                   SOCK_ERROR) {
+          sent = true;
+        } else {
+          lastErr = (nicErr != 0) ? nicErr : sendSock_.lastError();
+        }
+#ifdef _WIN32
+        // Also emit limited broadcast bound to this NIC so peers relying on
+        // 255.255.255.255 still receive it under Windows strong host model.
+        int limitedErr = 0;
+        if (sendFromInterface(nic.localIp, broadcastAddr_, bytes.data(),
+                              bytes.size(), limitedErr)) {
+          sent = true;
+        }
+#endif
+      }
+
+      if (sendSock_.sendTo(broadcastAddr_, bytes.data(), bytes.size()) !=
+          SOCK_ERROR) {
+        sent = true;
+      } else if (lastErr == 0) {
+        lastErr = sendSock_.lastError();
+      }
+
+      if (!sent || nicTargets.empty()) {
+        SockAddr loBcast("127.255.255.255", config_.udpPort, AF_INET);
+        if (sendSock_.sendTo(loBcast, bytes.data(), bytes.size()) !=
+            SOCK_ERROR) {
+          sent = true;
+        } else if (lastErr == 0) {
+          lastErr = sendSock_.lastError();
+        }
+      }
+    } else {
+      if (sendSock_.sendTo(broadcastAddr_, bytes.data(), bytes.size()) !=
+          SOCK_ERROR) {
         sent = true;
       } else {
         lastErr = sendSock_.lastError();
       }
-    } else {
-      lastErr = sendSock_.lastError();
     }
   }
   if (!sent && status != PeerStatus::Offline) {
-    reportError("UDP broadcast send failed (err=" + std::to_string(lastErr) +
-                ")");
+    if (lastErr < 0) {
+      reportError("Failed to serialize DiscoveryPacket");
+    } else {
+      reportError("UDP broadcast send failed (err=" + std::to_string(lastErr) +
+                  ")");
+    }
   }
   return sent;
 }
@@ -218,24 +344,36 @@ void DiscoveryService::reportError(const std::string &msg) {
   invokeSafe(errCb, msg);
 }
 
-
 void DiscoveryService::listenLoop() {
   std::array<std::uint8_t, 2048> buf{};
+  int consecutiveErrors = 0;
+  auto lastErrReport = std::chrono::steady_clock::time_point{};
   while (running_.load()) {
     SockAddr sender;
     const NetResult n = listenSock_.recvFrom(sender, buf.data(), buf.size());
     if (n > 0) {
+      consecutiveErrors = 0;
       handleIncomingPacket(sender, buf.data(), static_cast<std::size_t>(n));
       continue;
     }
     if (!running_.load())
       break;
-    if (n == SOCK_ERROR && !netIsTimedOut(listenSock_.lastError())) {
+    const int err = listenSock_.lastError();
+    if (n == SOCK_ERROR && !netIsTimedOut(err)) {
+      ++consecutiveErrors;
+      const auto now = std::chrono::steady_clock::now();
+      if (consecutiveErrors == 1 ||
+          now - lastErrReport >= std::chrono::seconds(5)) {
+        lastErrReport = now;
+        reportError("UDP discovery recv failed (err=" + std::to_string(err) +
+                    ")");
+      }
       std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    } else {
+      consecutiveErrors = 0;
     }
   }
 }
-
 
 void DiscoveryService::maintenanceLoop() {
   auto lastAnnounce = std::chrono::steady_clock::now();
@@ -256,7 +394,6 @@ void DiscoveryService::maintenanceLoop() {
     cleanupExpiredPeers();
   }
 }
-
 
 void DiscoveryService::handleIncomingPacket(const SockAddr &sender,
                                             const std::uint8_t *data,
@@ -291,10 +428,14 @@ void DiscoveryService::handleIncomingPacket(const SockAddr &sender,
 void DiscoveryService::upsertPeer(const PeerInfo &info) {
   bool isNew = false;
   bool statusChanged = false;
+  std::lock_guard<std::mutex> dispatchLock(callbackDispatchMutex_);
   {
     std::lock_guard<std::mutex> lock(peersMutex_);
     auto it = peers_.find(info.peerId);
     if (it == peers_.end()) {
+      if (peers_.size() >= kMaxTrackedPeers) {
+        return;
+      }
       peers_.emplace(info.peerId, info);
       isNew = true;
     } else {
@@ -315,10 +456,10 @@ void DiscoveryService::upsertPeer(const PeerInfo &info) {
     invokeSafe(cbCopy.onPeerStatusChanged, info);
 }
 
-
 void DiscoveryService::removePeer(std::uint32_t peerId) {
   PeerInfo removed;
   bool found = false;
+  std::lock_guard<std::mutex> dispatchLock(callbackDispatchMutex_);
   {
     std::lock_guard<std::mutex> lock(peersMutex_);
     auto it = peers_.find(peerId);
@@ -342,6 +483,7 @@ void DiscoveryService::cleanupExpiredPeers() {
   std::vector<PeerInfo> expired;
   const auto now = std::chrono::steady_clock::now();
   const auto timeout = std::chrono::seconds(config_.peerTimeoutSec);
+  std::lock_guard<std::mutex> dispatchLock(callbackDispatchMutex_);
   {
     std::lock_guard<std::mutex> lock(peersMutex_);
     for (auto it = peers_.begin(); it != peers_.end();) {
