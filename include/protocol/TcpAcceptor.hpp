@@ -54,13 +54,16 @@ private:
   struct WorkerSlot {
     std::thread thread;
     std::atomic<bool> done{false};
+    std::shared_ptr<TcpSocket> pendingSock;
   };
 
   void acceptLoop();
-  void dispatchConnection(std::shared_ptr<TcpSocket> sock,
+  void dispatchConnection(const std::shared_ptr<WorkerSlot> &slot,
+                          const std::shared_ptr<TcpSocket> &sock,
                           const std::string &remoteIp);
   void reapFinishedWorkers();
 
+  mutable std::mutex lifecycleMutex_;
   TcpSocket listener_;
   TcpDispatchCallbacks callbacks_;
   std::atomic<bool> running_{false};

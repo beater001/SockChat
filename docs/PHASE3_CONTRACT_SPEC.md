@@ -1,7 +1,7 @@
 # SockChat — Đặc tả Hợp đồng Giai đoạn 3 & 4 (TCP Chat, File Transfer & Console UI)
 
 > **Cập nhật:** 09/12/2026  
-> **Mục đích:** Chốt bộ interface (`.hpp`) và khung biên dịch (`.cpp` stub) trên `main` để 3 thành viên (**Trọng**, **Long**, **Thịnh**) tách nhánh code song song không xung đột. Toàn bộ tầng nền (`sockchat_net`, `ByteOP`, `Packet`, `TcpPacketIO`, `DiscoveryService`) đã hoàn thiện và chạy test sẵn trên `main`.
+> **Mục đích:** Đặc tả bộ interface (`.hpp`) và quy ước tích hợp giữa các mô-đun **TCP Chat**, **File Transfer** và **Console UI** (toàn bộ các thành phần đã được triển khai đầy đủ trên repo).
 
 ---
 

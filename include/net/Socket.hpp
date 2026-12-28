@@ -1,9 +1,10 @@
 #pragma once
-#include "../platform/NetPlatform.hpp"
+#include "platform/NetPlatform.hpp"
+#include <atomic>
 class Socket {
 protected:
-  SocketHandle fd_ = INVALID_SOCK;
-  mutable int lastError_ = 0;
+  std::atomic<SocketHandle> fd_{INVALID_SOCK};
+  mutable std::atomic<int> lastError_{0};
   Socket() noexcept = default;
   Socket(Socket &&) noexcept;
   Socket &operator=(Socket &&) noexcept;

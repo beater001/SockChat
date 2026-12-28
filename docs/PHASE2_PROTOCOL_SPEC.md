@@ -23,10 +23,10 @@ flowchart TD
 ```
 
 ### Tại sao lại thiết kế như vậy?
-1. **Tách biệt tầng `protocol` khỏi hệ điều hành (OS-independent):** `ByteRead`/`ByteWrite` dùng phép dịch bit thuần C++ (Big-Endian), không phụ thuộc Winsock hay POSIX → dễ viết unit test, chạy giống hệt nhau trên Windows và Linux.
+1. **Tách biệt tầng `protocol` khỏi hệ điều hành (OS-independent API):** `ByteRead`/`ByteWrite` chuẩn hóa Big-Endian (dùng `htons`/`htonl`/`ntohs`/`ntohl` cho 16/32-bit và ghép 2×32-bit cho 64-bit) → dễ viết unit test, chạy giống hệt nhau trên Windows và Linux.
 2. **Một khung `Packet` dùng chung cho cả UDP lẫn TCP:**
    - **Với UDP (GĐ 2):** Nhận trọn 1 datagram → `decodeHeader` → kiểm tra `remaining() == payloadLength` → `decodePayload`.
-   - **Với TCP (GĐ 3):** Vì TCP là byte-stream (dễ dính/tách gói), chỉ cần `recvAll(8 byte)` → `decodeHeader` để biết `payloadLength` → `recvAll(payloadLength byte)` → `decodePayload`.
+   - **Với TCP (GĐ 3):** Vì TCP là byte-stream (dễ dính/tách gói), chỉ cần `recvPacket()` đọc 8 byte header → `decodeHeader` để biết `payloadLength` → đọc đúng `payloadLength` byte → `decodePayload`.
 3. **Contract-first (Chốt Header trước):** Khi 3 file header đã chốt, Long, Trọng và Thịnh làm song song trên 3 nhánh riêng; Thịnh có thể viết khung `DiscoveryService` ngay bằng mock/stub rồi ghép vào sau.
 
 ---
@@ -39,8 +39,8 @@ flowchart TD
 | `include/protocol/ByteOP.hpp` | Đổi `ByteRead` sang non-owning pointer (`data_`, `size_`, `offset_`), thêm constructor, `remaining()`, `skip()`, `offset()`, `writeU64`/`readU64`, `readString`/`writeString` (uint16 length-prefixed), và getter `buffer()`/`data()`/`size()` ở `ByteWrite`. | Tránh copy thừa khi nhận buffer từ `UdpSocket::recvFrom`, theo dõi vị trí đọc, kiểm tra biên an toàn (kèm rollback `offset_` khi đọc lỗi) và hỗ trợ kích thước 64-bit cho truyền file. |
 | `include/protocol/Packet.hpp` | Định nghĩa rõ `PROTOCOL_MAGIC`, `PROTOCOL_VERSION`, `PACKET_HEADER_SIZE`, `MAX_PACKET_PAYLOAD_SIZE`, `enum class PacketType`, `struct PacketHeader`, `Packet::serialize()` và `Packet::serializeTo()`. | Chặn gói rác/giả mạo gây tràn RAM (`MAX_PACKET_PAYLOAD_SIZE`), tự động tính `PayloadLength` tránh lệch byte, và chừa sẵn mã `PacketType` cho TCP Chat/File. |
 | `include/protocol/discovery/DiscoveryPacket.hpp` | Kế thừa `Packet`, dùng `writeString`/`readString` (tối đa `DISCOVERY_NAME_SIZE = 32` byte), nâng `PeerId` từ `uint16_t` (2B) → `uint32_t` (4B), thêm `enum class PeerStatus` (`Offline`, `Online`, `Away`) và `DEFAULT_DISCOVERY_PORT`. | Giảm rủi ro trùng `PeerId` khi chạy nhiều máy/instance; hỗ trợ trạng thái `Away` và gửi gói `Offline` khi thoát app để xóa peer tức thì. |
-| `src/net/UdpSocket.cpp` *(cần fix nhỏ)* | Trong `bindAddr()`: đổi mã lỗi khi `!isValid()` thành `NET_ERR_BADF` và thêm kiểm tra `!addr.isValid()`. | Đồng bộ quy ước báo lỗi với các hàm khác trong `Socket`/`TcpSocket`/`UdpSocket`. |
-| `CMakeLists.txt` *(cần fix nhỏ)* | Không hardcode bắt buộc folder `tests/` (vì `tests/` đang nằm trong `.gitignore`). | Tránh lỗi configure CMake khi thành viên khác pull code từ GitHub về. |
+| `src/net/UdpSocket.cpp` *(đã hoàn thành)* | Trong `bindAddr()`: đổi mã lỗi khi `!isValid()` thành `NET_ERR_BADF` và thêm kiểm tra `!addr.isValid()`. | Đồng bộ quy ước báo lỗi với các hàm khác trong `Socket`/`TcpSocket`/`UdpSocket`. |
+| `CMakeLists.txt` *(đã hoàn thành)* | Dùng `file(GLOB ... CONFIGURE_DEPENDS)` dưới cờ `SOCKCHAT_BUILD_TESTS` và `tests/` đã được track trong repo. | Tránh lỗi configure CMake khi bật/tắt test. |
 
 ---
 

@@ -211,6 +211,55 @@ bool testTcpSocketOptionsAndFragmentedPacketIO() {
   return true;
 }
 
+bool testZeroTimeoutWaitAndStalledPartialHeaderTimeout() {
+  TcpSocket listener;
+  CHECK(listener.createListener(0, 4));
+  SockAddr bound;
+  SockLen len = bound.getStorageSize();
+  CHECK(::getsockname(listener.nativeSocket(), bound.getPointerAddr(), &len) !=
+        SOCK_ERROR);
+  const std::uint16_t port = bound.getPort();
+
+  std::atomic<bool> done{false};
+  std::thread serverThread([&]() {
+    SockAddr peer;
+    TcpSocket accepted = listener.acceptClient(peer);
+    if (!accepted.isValid())
+      return;
+    const std::uint8_t partial[3] = {'S', 'C', 0x01};
+    accepted.sendAll(partial, sizeof(partial));
+    while (!done.load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    accepted.closeSocket();
+  });
+
+  TcpSocket client;
+  CHECK(client.connectTo(SockAddr::loopback(port), 1500));
+  // Wait until data arrives, then verify waitReadable(0) returns 1 on POSIX too.
+  CHECK(client.waitReadable(1500) == 1);
+  CHECK(client.waitReadable(0) == 1);
+
+  std::atomic<bool> running{true};
+  PacketHeader hdr;
+  std::vector<std::uint8_t> payload;
+  const auto t0 = std::chrono::steady_clock::now();
+  CHECK(recvPacket(client, hdr, payload, running, 250) ==
+        RecvPacketStatus::Timeout);
+  const auto elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                             std::chrono::steady_clock::now() - t0)
+                             .count();
+  CHECK(elapsedMs >= 180 && elapsedMs < 2000);
+
+  done.store(true);
+  client.closeSocket();
+  serverThread.join();
+  listener.closeSocket();
+
+  std::cout << "[PASS] testZeroTimeoutWaitAndStalledPartialHeaderTimeout\n";
+  return true;
+}
+
 } // namespace
 
 int main() {
@@ -225,6 +274,8 @@ int main() {
   if (!testPacketTypesAndSerializeTo())
     return 1;
   if (!testTcpSocketOptionsAndFragmentedPacketIO())
+    return 1;
+  if (!testZeroTimeoutWaitAndStalledPartialHeaderTimeout())
     return 1;
 
   std::cout << "All ByteOP/Packet/TcpPacketIO tests passed!\n";

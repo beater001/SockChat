@@ -1,10 +1,23 @@
 #include "protocol/discovery/DiscoveryPacket.hpp"
 #include <utility>
+
+namespace {
+std::string clampUtf8Name(const std::string &raw, std::size_t maxBytes) {
+    if (raw.size() <= maxBytes)
+        return raw;
+    std::size_t end = maxBytes;
+    while (end > 0 &&
+           (static_cast<unsigned char>(raw[end]) & 0xC0u) == 0x80u) {
+        --end;
+    }
+    return raw.substr(0, end);
+}
+} // namespace
+
 void DiscoveryPacket::encodePayload(ByteWrite &out) const
 {
-    // cut name to 32 byte for safety and save [2B length + string]
-    const std::string safeName =
-        (name.size() > DISCOVERY_NAME_SIZE) ? name.substr(0, DISCOVERY_NAME_SIZE) : name;
+    // cut name to 32 byte on UTF-8 boundary and save [2B length + string]
+    const std::string safeName = clampUtf8Name(name, DISCOVERY_NAME_SIZE);
     out.writeString(safeName);
 
     // TcpPort (2B) -> status (1B) -> PeerID (4B)

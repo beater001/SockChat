@@ -251,6 +251,49 @@ void testSanitizeChatText() {
                "sanitizeChatText preserves valid UTF-8");
 }
 
+void testSimultaneousConnectAndOversizeRejection() {
+    // 1. Simultaneous openChat tie-breaker keeps one healthy session alive
+    TestNode a(10, "Alpha", 25200);
+    TestNode b(20, "Beta", 25300);
+
+    ChatOpenResult resA;
+    ChatOpenResult resB;
+    std::thread tA([&]() { resA = a.chat.openChat(b.info); });
+    std::thread tB([&]() { resB = b.chat.openChat(a.info); });
+    tA.join();
+    tB.join();
+
+    // Give winning direction a moment to settle on both peers.
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    expectTrue(resA.ok || resB.ok, "At least one simultaneous openChat succeeds");
+
+    // Ensure Alpha -> Beta can still exchange messages cleanly.
+    if (!a.chat.openChat(b.info).ok) {
+        expectTrue(false, "Alpha openChat(Beta) after simultaneous connect");
+    }
+    std::string err;
+    expectTrue(a.chat.sendMessage("hello-after-race", err),
+               "Alpha sends after simultaneous connect");
+    expectTrue(waitUntil([&]() {
+                   std::lock_guard<std::mutex> lock(b.eventsMutex);
+                   return !b.receivedMessages.empty();
+               }),
+               "Beta receives after simultaneous connect");
+
+    // 2. Oversized > 65535B message rejected instead of silently truncated
+    std::string huge(MAX_CHAT_MESSAGE_SIZE + 1, 'x');
+    expectTrue(!a.chat.sendMessage(huge, err),
+               "sendMessage rejects message > MAX_CHAT_MESSAGE_SIZE");
+    expectTrue(!err.empty(), "oversize rejection sets error message");
+
+    // 3. ack.peerId mismatch rejected
+    TestNode spoof(99, "Spoof", 25400);
+    PeerInfo wrongPeer = spoof.info;
+    wrongPeer.peerId = 77;
+    ChatOpenResult mismatchRes = a.chat.openChat(wrongPeer);
+    expectTrue(!mismatchRes.ok, "openChat rejects mismatched ack.peerId");
+}
+
 } // namespace
 
 int main() {
@@ -264,6 +307,7 @@ int main() {
     testLeaveResetsBothSides();
     testAbruptCloseAndPeerOffline();
     testSanitizeChatText();
+    testSimultaneousConnectAndOversizeRejection();
 
     std::cout << "[PASS] All test_chat_service integration tests passed!\n";
     return 0;

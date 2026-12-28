@@ -93,6 +93,7 @@ private:
   std::atomic<PeerStatus> localStatus_{PeerStatus::Online};
   mutable std::mutex sendMutex_;
   mutable std::mutex callbacksMutex_;
+  mutable std::mutex callbackDispatchMutex_;
   DiscoveryCallbacks callbacks_;
 
 public:

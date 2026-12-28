@@ -1,5 +1,7 @@
 #pragma once
 #include <atomic>
+#include <cstddef>
+#include <memory>
 #include <mutex>
 #include <string>
 
@@ -15,7 +17,7 @@
 class ConsoleUI {
 public:
   ConsoleUI();
-  ~ConsoleUI() = default;
+  ~ConsoleUI();
 
   ConsoleUI(const ConsoleUI &) = delete;
   ConsoleUI &operator=(const ConsoleUI &) = delete;
@@ -39,7 +41,11 @@ public:
   bool readLine(std::string &outLine, const std::atomic<bool> &running);
 
 private:
+  struct PlatformState;
+  static constexpr std::size_t kMaxInputBufferBytes = 65535;
+
   std::mutex uiMutex_;
   std::string inputBuffer_;
   bool interactive_ = false;
+  std::unique_ptr<PlatformState> platformState_;
 };
